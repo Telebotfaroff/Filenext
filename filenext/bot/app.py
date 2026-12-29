@@ -10,7 +10,8 @@ from io import BytesIO
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.constants import ChatAction
-from telegram.error import BadRequest, RetryAfter, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError, TimedOut, NetworkError
+from telegram.request import HTTPXRequest
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 
 from filenext.pipeline import MediaPipeline
@@ -516,6 +517,15 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await asyncio.gather(refresh_task, return_exceptions=True)
 
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """Log update failures without allowing transient Telegram network errors to kill polling."""
+    error = context.error
+    if isinstance(error, (TimedOut, NetworkError)):
+        log.warning("Transient Telegram network error while processing update: %s", error)
+        return
+    log.exception("Unhandled Telegram update error", exc_info=error)
+
+
 async def post_init(application: Application):
     """Publish commands in Telegram's native bot command menu."""
     await application.bot.set_my_commands([
@@ -535,7 +545,20 @@ def main():
         raise SystemExit("Set TELEGRAM_BOT_TOKEN and FILENEXT_API_KEY environment variables.")
     delete_after_upload = os.environ.get("DELETE_AFTER_UPLOAD", "true").strip().lower() in {"1", "true", "yes", "on"}
     pipeline = MediaPipeline(key, workers=int(os.environ.get("UPLOAD_WORKERS", "4")), delete_after_upload=delete_after_upload)
-    app = Application.builder().token(token).post_init(post_init).build()
+    # Telegram API calls can be slow on mobile/Colab networks. Use explicit
+    # timeouts for normal requests and long polling, rather than PTB's short defaults.
+    telegram_request = HTTPXRequest(
+        connection_pool_size=16, connect_timeout=20, read_timeout=60,
+        write_timeout=60, pool_timeout=20,
+    )
+    polling_request = HTTPXRequest(
+        connection_pool_size=4, connect_timeout=20, read_timeout=75,
+        write_timeout=30, pool_timeout=20,
+    )
+    app = (Application.builder().token(token)
+           .request(telegram_request)
+           .get_updates_request(polling_request)
+           .post_init(post_init).build())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CallbackQueryHandler(refresh_status, pattern="^job_refresh$"))
@@ -544,6 +567,7 @@ def main():
     app.add_handler(CommandHandler("cancelall", cancel_all_command))
     app.add_handler(CallbackQueryHandler(collection_choice, pattern="^collection_(all|custom):"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
+    app.add_error_handler(error_handler)
     log.info("FileNext bot starting; upload workers=%s delete_after_upload=%s", pipeline.uploader.workers, pipeline.delete_after_upload)
     app.run_polling(drop_pending_updates=True)
 
