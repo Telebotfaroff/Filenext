@@ -197,12 +197,12 @@ async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not query:
         return
     if query.data == "job_cancel_all":
-        count = await _cancel_tasks()
-        await _answer_callback_safely(query, f"Cancellation requested for {count} process(es).", show_alert=True)
+        await _answer_callback_safely(query, "Cancelling all active processes.", show_alert=True)
+        await _cancel_tasks()
         return
     if query.data == "job_cancel_user":
-        count = await _cancel_tasks(query.from_user.id)
-        await _answer_callback_safely(query, "Cancellation requested." if count else "No active process.", show_alert=True)
+        await _answer_callback_safely(query, "Cancelling your active process(es).", show_alert=True)
+        await _cancel_tasks(query.from_user.id)
         return
     job = context.application.bot_data.get("active_statuses", {}).get(query.message.message_id if query.message else -1)
     if not job or job.get("finished"):
@@ -213,8 +213,8 @@ async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     task = job.get("task")
     if task and not task.done():
-        task.cancel()
         await _answer_callback_safely(query, "Cancellation requested.", show_alert=True)
+        task.cancel()
     else:
         await _answer_callback_safely(query, "This process is no longer running.", show_alert=True)
 
