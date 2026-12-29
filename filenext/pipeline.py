@@ -82,4 +82,3 @@ class MediaPipeline:
     async def process_with_thumbnail(self, url: str) -> tuple[UploadResult, bytes | None]:
         """Process media and return an optional bounded image for Telegram preview."""
         return await self._process(url, with_thumbnail=True)
-{­²Ö­ºÍ
