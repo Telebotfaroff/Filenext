@@ -354,7 +354,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Commands:\n/start — introduction\n/help — help\n\n"
+        "Commands:\n/start — introduction\n/help — help\n/system — CPU & RAM usage\n/stats — system stats\n"
+        "/cancel — cancel your job\n/cancelall — cancel all jobs\n\n"
         "Send a video URL, direct video URL, VePorn category, or pornstar page to start a job. "
         "The live status shows crawl, download, and FileNext upload progress."
     )
