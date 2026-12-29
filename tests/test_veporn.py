@@ -88,5 +88,18 @@ class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.download_url, "https://cdn.veporn.com/video.mp4")
 
 
+    async def test_page_size_is_bounded(self):
+        async def handler(request):
+            return httpx.Response(200, text=HTML, request=request)
+
+        extractor = VePornExtractor(
+            max_page_bytes=32,
+            transport=httpx.MockTransport(handler),
+        )
+        with self.assertRaisesRegex(VePornExtractionError, "exceeds"):
+            await extractor.extract(PAGE_URL, validate_media=False)
+
+
+
 if __name__ == "__main__":
     unittest.main()
