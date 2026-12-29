@@ -88,8 +88,9 @@ class VePornExtractor(BaseExtractor):
                 page.extend(block)
             final_url = str(response.url)
             encoding = response.encoding or "utf-8"
+        page_text = bytes(page).decode(encoding, errors="replace")
         parser = _PageMetadata()
-        parser.feed(bytes(page).decode(encoding, errors="replace"))
+        parser.feed(page_text)
         videos, next_pages = [], []
         for href, rel, css, _ in parser.links:
             absolute, _ = urldefrag(urljoin(final_url, href))
@@ -108,9 +109,32 @@ class VePornExtractor(BaseExtractor):
                   or "page=" in parsed.query.lower()):
                 next_pages.append(absolute)
         # Preserve order while removing duplicate cards and pagination links.
+        # VePorn's category and pornstar pages use cursor-based infinite scroll.
+        # Their first batch is embedded in the Next.js RSC payload; subsequent
+        # batches come from the fetchUrl endpoint with ?cursor=<nextCursor>.
+        cursor_info = None
+        match = re.search(
+            r'initialCursor\\":\\"([^\\"]*)\\".*?fetchUrl\\":\\"([^\\"]*)\\"',
+            page_text, re.S,
+        )
+        if match:
+            cursor, fetch_url = match.groups()
+            try:
+                fetch_url = json.loads('"' + fetch_url + '"')
+                api_url = urljoin(final_url, fetch_url)
+                if urlparse(api_url).hostname in {"veporn.com", "www.veporn.com"}:
+                    cursor_info = (api_url, cursor)
+            except (ValueError, TypeError):
+                cursor_info = None
+        # Fallback to slugs embedded in the RSC payload when card anchors are
+        # not exposed as ordinary links in the server-rendered HTML.
+        if not videos:
+            for slug in re.findall(r'\\"slug\\":\\"([^\\"]+)\\"', page_text):
+                if slug and not slug.startswith(("http://", "https://")):
+                    videos.append(urljoin(final_url, "/" + slug.strip("/")))
         videos = list(dict.fromkeys(videos))
         next_pages = list(dict.fromkeys(next_pages))
-        return videos, next_pages
+        return videos, next_pages, cursor_info
 
     async def iter_collection_pages(self, url: str):
         """Yield listing pages while a bounded producer scans later pages in background."""
@@ -133,7 +157,7 @@ class VePornExtractor(BaseExtractor):
                             continue
                         seen_pages.add(page_url)
                         try:
-                            videos, next_pages = await self._fetch_listing(client, page_url)
+                            videos, next_pages, cursor_info = await self._fetch_listing(client, page_url)
                         except Exception as exc:
                             if page_number == 0:
                                 raise
@@ -143,6 +167,38 @@ class VePornExtractor(BaseExtractor):
                         seen_videos.update(fresh)
                         page_number += 1
                         await queue.put((page_number, fresh))
+                        # Consume every infinite-scroll API batch before moving
+                        # to any conventional pagination links.
+                        if cursor_info:
+                            api_url, cursor = cursor_info
+                            has_more = bool(cursor)
+                            while has_more and page_number < 100:
+                                try:
+                                    api_response = await client.get(
+                                        api_url, params={"cursor": cursor},
+                                        headers={"Referer": page_url, "Accept": "application/json"},
+                                    )
+                                    api_response.raise_for_status()
+                                    payload = api_response.json()
+                                    batch = payload.get("data", [])
+                                    fresh_api = []
+                                    for entry in batch:
+                                        slug = entry.get("slug") if isinstance(entry, dict) else None
+                                        if slug:
+                                            video_url = urljoin(page_url, "/" + str(slug).strip("/"))
+                                            if video_url not in seen_videos:
+                                                fresh_api.append(video_url)
+                                    fresh_api = list(dict.fromkeys(fresh_api))
+                                    seen_videos.update(fresh_api)
+                                    page_number += 1
+                                    await queue.put((page_number, fresh_api))
+                                    cursor = payload.get("nextCursor")
+                                    has_more = bool(payload.get("hasMore") and cursor)
+                                except Exception:
+                                    # Keep all videos already discovered if a later
+                                    # cursor request fails; don't discard the scan.
+                                    has_more = False
+                                    break
                         for next_url in next_pages:
                             if next_url not in seen_pages and next_url not in pending:
                                 pending.append(next_url)
