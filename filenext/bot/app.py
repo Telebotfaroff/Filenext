@@ -83,7 +83,11 @@ def _render(job: dict) -> str:
         lines += ["", f"<b>⏳ {html.escape(str(state.get('message', 'Preparing job…')))}</b>"]
     if state.get("last_error"):
         lines += ["", f"<b>⚠️ Last error:</b> {html.escape(str(state['last_error'])[:180])}"]
-    lines += ["", "<code>━━━━━━━━━━━━━━━━━━━━</code>", f"<i>Auto-refresh: {AUTO_REFRESH_SECONDS}s • Telegram-safe updates</i>"]
+    lines += ["", "<code>━━━━━━━━━━━━━━━━━━━━</code>"]
+    if job.get("finished") or phase in {"finished", "failed"}:
+        lines.append("<i>Transfer session closed.</i>")
+    else:
+        lines.append(f"<i>Auto-refresh: {AUTO_REFRESH_SECONDS}s • Telegram-safe updates</i>")
     return "\n".join(lines)[:3900]
 
 
@@ -98,7 +102,8 @@ async def _edit_status(context: ContextTypes.DEFAULT_TYPE, job: dict, *, force: 
     try:
         await context.bot.edit_message_text(
             chat_id=job["chat_id"], message_id=job["message_id"], text=_render(job),
-            parse_mode="HTML", reply_markup=_keyboard(), disable_web_page_preview=True,
+            parse_mode="HTML", reply_markup=None if job.get("finished") or job["state"].get("phase") in {"finished", "failed"} else _keyboard(),
+            disable_web_page_preview=True,
         )
         job["last_edit"] = time.monotonic()
         return True
@@ -106,7 +111,8 @@ async def _edit_status(context: ContextTypes.DEFAULT_TYPE, job: dict, *, force: 
         if "Message is not modified" in str(exc):
             job["last_edit"] = now
             return False
-        log.debug("Status edit rejected: %s", exc)
+        log.warning("Status edit rejected for message %s (finished=%s, phase=%s): %s",
+                    job.get("message_id"), job.get("finished"), job["state"].get("phase"), exc)
     except RetryAfter as exc:
         await asyncio.sleep(float(exc.retry_after) + 0.5)
     except TelegramError:
@@ -127,6 +133,9 @@ async def refresh_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     job = jobs.get(query.message.message_id)
     if not job:
         await query.answer("This job is no longer active.", show_alert=True)
+        return
+    if job.get("finished") or job["state"].get("phase") in {"finished", "failed"}:
+        await query.answer("This transfer is already finished.", show_alert=True)
         return
     if query.from_user.id != job["owner_id"]:
         await query.answer("Only the person who started this job can refresh it.", show_alert=True)
