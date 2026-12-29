@@ -113,12 +113,10 @@ class VePornExtractor(BaseExtractor):
         # Their first batch is embedded in the Next.js RSC payload; subsequent
         # batches come from the fetchUrl endpoint with ?cursor=<nextCursor>.
         cursor_info = None
-        match = re.search(
-            r'initialCursor\\":\\"([^\\"]*)\\".*?fetchUrl\\":\\"([^\\"]*)\\"',
-            page_text, re.S,
-        )
-        if match:
-            cursor, fetch_url = match.groups()
+        cursor_match = re.search(r'initialCursor\\":\\"(.*?)\\"', page_text, re.S)
+        fetch_match = re.search(r'fetchUrl\\":\\"(.*?)\\"', page_text, re.S)
+        if cursor_match and fetch_match:
+            cursor, fetch_url = cursor_match.group(1), fetch_match.group(1)
             try:
                 fetch_url = json.loads('"' + fetch_url + '"')
                 api_url = urljoin(final_url, fetch_url)
@@ -126,12 +124,10 @@ class VePornExtractor(BaseExtractor):
                     cursor_info = (api_url, cursor)
             except (ValueError, TypeError):
                 cursor_info = None
-        # Fallback to slugs embedded in the RSC payload when card anchors are
-        # not exposed as ordinary links in the server-rendered HTML.
-        if not videos:
-            for slug in re.findall(r'\\"slug\\":\\"([^\\"]+)\\"', page_text):
-                if slug and not slug.startswith(("http://", "https://")):
-                    videos.append(urljoin(final_url, "/" + slug.strip("/")))
+        # Include all video slugs in the initial server-rendered batch.
+        for slug in re.findall(r'\\"slug\\":\\"([^\\"]+)\\"', page_text):
+            if slug and not slug.startswith(("http://", "https://")):
+                videos.append(urljoin(final_url, "/" + slug.strip("/")))
         videos = list(dict.fromkeys(videos))
         next_pages = list(dict.fromkeys(next_pages))
         return videos, next_pages, cursor_info
