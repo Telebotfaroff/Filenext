@@ -16,10 +16,9 @@ class StatusRenderingTests(unittest.TestCase):
             },
         }
         rendered = _render(job)
-        for expected in ("Collection crawler", "Page scanned", "12", "sample.mp4",
-                         "DOWNLOAD", "FILENEXT UPLOAD", "Speed", "ETA", "Parts", "Workers"):
-            if expected == "DOWNLOAD":
-                continue  # download and upload are mutually exclusive phases
+        for expected in ("COLLECTION OVERVIEW", "Page scanned", "12", "sample.mp4",
+                         "FILENEXT UPLOAD", "Speed", "Time left", "Parts", "Workers",
+                         "⚡️", "☁️", "🚀"):
             self.assertIn(expected, rendered)
 
     def test_refresh_keyboard_has_manual_refresh_button(self):
