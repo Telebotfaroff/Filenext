@@ -127,21 +127,41 @@ async def _auto_refresh(context: ContextTypes.DEFAULT_TYPE, job: dict):
             await _edit_status(context, job)
 
 
+async def _answer_callback_safely(query, text: str, *, show_alert: bool = False):
+    """Acknowledge a Telegram callback without allowing expired queries to crash the handler."""
+    try:
+        await query.answer(text, show_alert=show_alert)
+    except BadRequest as exc:
+        message = str(exc).lower()
+        if "query is too old" in message or "query_id_invalid" in message or "query id is invalid" in message:
+            log.debug("Ignoring expired callback query")
+            return
+        log.warning("Could not answer callback query: %s", exc)
+    except TelegramError:
+        log.exception("Could not answer callback query")
+
+
 async def refresh_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if not query:
+        return
     jobs = context.application.bot_data.get("active_statuses", {})
-    job = jobs.get(query.message.message_id)
+    message = query.message
+    job = jobs.get(message.message_id) if message else None
     if not job:
-        await query.answer("This job is no longer active.", show_alert=True)
+        await _answer_callback_safely(query, "This job is no longer active.", show_alert=True)
         return
     if job.get("finished") or job["state"].get("phase") in {"finished", "failed"}:
-        await query.answer("This transfer is already finished.", show_alert=True)
+        await _answer_callback_safely(query, "This transfer is already finished.", show_alert=True)
         return
     if query.from_user.id != job["owner_id"]:
-        await query.answer("Only the person who started this job can refresh it.", show_alert=True)
+        await _answer_callback_safely(query, "Only the person who started this job can refresh it.", show_alert=True)
         return
     changed = await _edit_status(context, job, force=True)
-    await query.answer("Status refreshed." if changed else "Status was refreshed recently. Try again in a moment.")
+    await _answer_callback_safely(
+        query,
+        "Status refreshed." if changed else "Status was refreshed recently. Try again in a moment."
+    )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
