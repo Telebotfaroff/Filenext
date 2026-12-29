@@ -240,7 +240,7 @@ def _system_keyboard() -> InlineKeyboardMarkup:
 
 async def setram_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args or len(context.args) != 1:
-        await update.message.reply_text("Usage: /setram 1024\\nUse /setram 0 to disable RAM protection.")
+        await update.message.reply_text("Usage: /setram 1024\nUse /setram 0 to disable RAM protection.")
         return
     try:
         limit_mb = int(context.args[0])
