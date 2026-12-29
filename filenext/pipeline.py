@@ -23,10 +23,11 @@ def safe_filename(title: str) -> str:
 
 
 class MediaPipeline:
-    def __init__(self, api_key: str, *, temp_dir: str = "storage/tmp", workers: int = 4):
+    def __init__(self, api_key: str, *, temp_dir: str = "storage/tmp", workers: int = 4, delete_after_upload: bool = True):
         self.registry = build_registry()
         self.uploader = FileNextUploader(api_key, workers=workers)
         self.temp_dir = Path(temp_dir)
+        self.delete_after_upload = delete_after_upload
 
     async def _fetch_thumbnail(self, url: str | None) -> bytes | None:
         if not url:
@@ -56,10 +57,11 @@ class MediaPipeline:
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         filename = safe_filename(media.title)
         path = self.temp_dir / f"{uuid.uuid4().hex}_{filename}"
-        try:
-            await download_to_file(media, path)
-            result = await self.uploader.upload(path, name=filename)
-        finally:
+        await download_to_file(media, path)
+        result = await self.uploader.upload(path, name=filename)
+
+        # Delete only after FileNext confirms success; retain failed uploads for recovery.
+        if self.delete_after_upload:
             path.unlink(missing_ok=True)
 
         thumbnail = await self._fetch_thumbnail(media.thumbnail_url) if with_thumbnail else None
