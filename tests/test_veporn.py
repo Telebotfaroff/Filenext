@@ -32,7 +32,7 @@ class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
         async def handler(request):
             seen.append((request.method, request.url.host, request.headers))
             if request.url.host == "veporn.com":
-                return httpx.Response(200, text=HTML, request=request)
+                return httpx.Response(200, text=HTML, headers={"content-type": "text/html; charset=utf-8"}, request=request)
             return httpx.Response(
                 206,
                 headers={
@@ -80,7 +80,7 @@ class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
         </script>
         """
         async def handler(request):
-            return httpx.Response(200, text=html, request=request)
+            return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"}, request=request)
 
         extractor = VePornExtractor(transport=httpx.MockTransport(handler))
         result = await extractor.extract(PAGE_URL, validate_media=False)
