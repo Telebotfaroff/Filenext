@@ -16,9 +16,11 @@ from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQu
 
 from filenext.pipeline import MediaPipeline
 from filenext.extractors.veporn import VePornExtractor
+from filenext.ram_guard import RamGuard
 
 log = logging.getLogger(__name__)
 pipeline: MediaPipeline | None = None
+ram_guard = RamGuard()
 user_locks: dict[int, asyncio.Lock] = {}
 active_processes: dict[int, set[asyncio.Task]] = {}
 global_job = asyncio.Semaphore(1)
@@ -59,6 +61,7 @@ def _render(job: dict) -> str:
 
     phase_labels = {
         "queued": "🕓 QUEUED",
+        "paused_ram": "🧮 PAUSED • RAM LIMIT",
         "extracting": "🔎 PREPARING",
         "crawling": "🕷 SCANNING",
         "download": "⬇️ DOWNLOADING",
@@ -198,7 +201,10 @@ async def _collect_system_stats() -> dict:
             "cores": psutil.cpu_count(logical=True) or 1,
         }
 
-    return await asyncio.to_thread(collect)
+    stats = await asyncio.to_thread(collect)
+    guard = ram_guard.snapshot()
+    stats.update(ram_limit_mb=guard["limit_mb"], ram_limit_percent=guard["limit_percent"], ram_paused=guard["paused"])
+    return stats
 
 
 def _render_system_stats(stats: dict) -> str:
@@ -216,6 +222,11 @@ def _render_system_stats(stats: dict) -> str:
         f"├ 🤖 Bot RAM: <b>{_fmt_size(stats['process_ram'])}</b>",
         f"└ 📦 Bot RAM share: <b>{stats['process_ram_percent']:.1f}%</b>",
         "",
+        "<b>🛡️ RAM PROTECTION</b>",
+        f"├ 🎚️ Configured limit: <b>{stats.get('ram_limit_mb', 0) or 'Disabled'}{' MB' if stats.get('ram_limit_mb', 0) else ''}</b>",
+        f"├ 📍 Usage against limit: <b>{stats.get('ram_limit_percent', 0):.1f}%</b>",
+        f"└ 🚦 Status: <b>{'PAUSED — waiting for RAM to fall' if stats.get('ram_paused') else 'ACTIVE'}</b>",
+        "",
         "<code>━━━━━━━━━━━━━━━━━━━━</code>",
         "<i>🔄 Tap refresh for the latest snapshot.</i>",
     ])
@@ -225,6 +236,23 @@ def _system_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔄 Refresh system stats", callback_data="system_refresh")]
     ])
+
+
+async def setram_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args or len(context.args) != 1:
+        await update.message.reply_text("Usage: /setram 1024\\nUse /setram 0 to disable RAM protection.")
+        return
+    try:
+        limit_mb = int(context.args[0])
+        ram_guard.set_limit(limit_mb)
+        await ram_guard.check()
+    except (ValueError, OSError) as exc:
+        await update.message.reply_text(f"⚠️ Invalid RAM limit: {html.escape(str(exc))}")
+        return
+    if limit_mb == 0:
+        await update.message.reply_text("🛡️ RAM protection disabled.")
+    else:
+        await update.message.reply_text(f"🛡️ RAM protection set to <b>{limit_mb} MB</b>. New downloads pause at 90% and resume at 80%.", parse_mode="HTML")
 
 
 async def system_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -354,7 +382,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Commands:\n/start — introduction\n/help — help\n/system — CPU & RAM usage\n/stats — system stats\n"
+        "Commands:\n/start — introduction\n/help — help\n/system — CPU & RAM usage\n/stats — system stats\n/setram MB — set RAM safety limit (0 disables)\n"
         "/cancel — cancel your job\n/cancelall — cancel all jobs\n\n"
         "Send a video URL, direct video URL, VePorn category, or pornstar page to start a job. "
         "The live status shows crawl, download, and FileNext upload progress."
@@ -422,6 +450,9 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                     state = job["state"]
                     try:
                         state.update(phase="extracting", message=f"Extracting video {index} of {len(urls)}")
+                        if ram_guard.paused:
+                            state.update(phase="paused_ram", message="RAM limit reached; waiting for memory to fall below 80%.")
+                        await ram_guard.wait_until_allowed()
                         result, thumbnail = await pipeline.process_with_thumbnail(video_url, progress_callback=progress)
                         state.update(phase="crawling", uploaded=index, message=f"Uploaded {index} of {len(urls)}")
                         caption = (
@@ -609,6 +640,9 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async with lock:
         async with global_job:
             try:
+                if ram_guard.paused:
+                    job["state"].update(phase="paused_ram", message="RAM limit reached; waiting for memory to fall below 80%.")
+                await ram_guard.wait_until_allowed()
                 job["state"].update(phase="extracting", message="Extracting metadata…")
                 await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
                 result, thumbnail = await pipeline.process_with_thumbnail(url, progress_callback=progress)
@@ -658,10 +692,12 @@ async def post_init(application: Application):
         BotCommand("start", "Start the bot"),
         BotCommand("help", "Show help and available features"),
         BotCommand("system", "Show CPU and RAM usage"),
+        BotCommand("setram", "Set the RAM safety limit in MB"),
         BotCommand("cancel", "Cancel your active download or upload"),
         BotCommand("cancelall", "Cancel all active processes"),
     ])
-    log.info("Telegram command menu registered")
+    await ram_guard.start()
+    log.info("Telegram command menu registered; RAM guard started")
 
 
 def main():
@@ -689,6 +725,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["system", "stats"], system_command))
+    app.add_handler(CommandHandler("setram", setram_command))
     app.add_handler(CallbackQueryHandler(refresh_system_stats, pattern="^system_refresh$"))
     app.add_handler(CallbackQueryHandler(refresh_status, pattern="^job_refresh$"))
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern="^job_cancel($|_all$|_user$)"))
