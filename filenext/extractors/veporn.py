@@ -109,10 +109,12 @@ class VePornExtractor:
         *,
         timeout: float = 25.0,
         user_agent: str = DEFAULT_USER_AGENT,
+        max_page_bytes: int = 2 * 1024 * 1024,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.timeout = timeout
         self.user_agent = user_agent
+        self.max_page_bytes = max_page_bytes
         self.transport = transport
 
     async def extract(self, url: str, *, validate_media: bool = True) -> ExtractedMedia:
@@ -122,6 +124,7 @@ class VePornExtractor:
         if not _is_veporn_host(parsed.hostname):
             raise VePornExtractionError("URL is not hosted on vePorn.com.")
 
+        # Direct CDN links need no page request, cookies, or media probe.
         if _is_direct_mp4(url):
             return ExtractedMedia(
                 title=self._title_from_url(parsed.path),
@@ -131,29 +134,50 @@ class VePornExtractor:
             )
 
         headers = {"User-Agent": self.user_agent, "Accept": "text/html,application/xhtml+xml"}
+        limits = httpx.Limits(max_connections=4, max_keepalive_connections=2)
         async with httpx.AsyncClient(
-            timeout=self.timeout,
+            timeout=httpx.Timeout(self.timeout, connect=8.0),
+            limits=limits,
             follow_redirects=True,
             headers=headers,
             transport=self.transport,
         ) as client:
             try:
-                response = await client.get(url)
-                response.raise_for_status()
+                async with client.stream("GET", url) as response:
+                    response.raise_for_status()
+                    content_type = response.headers.get("content-type", "").lower()
+                    if content_type and "html" not in content_type and "xhtml" not in content_type:
+                        raise VePornExtractionError(
+                            f"Expected an HTML page, received content-type: {content_type}."
+                        )
+
+                    # Bound page memory independently of response Content-Length.
+                    page = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(page) + len(chunk) > self.max_page_bytes:
+                            raise VePornExtractionError(
+                                f"VePorn page exceeds the {self.max_page_bytes}-byte size limit."
+                            )
+                        page.extend(chunk)
+                    page_url = str(response.url)
+                    encoding = response.encoding or "utf-8"
+            except VePornExtractionError:
+                raise
             except httpx.HTTPError as exc:
                 raise VePornExtractionError(f"Could not fetch VePorn page: {exc}") from exc
 
-            video = _find_video_object(response.text)
+            html = bytes(page).decode(encoding, errors="replace")
+            video = _find_video_object(html)
             if not video:
                 raise VePornExtractionError("No VideoObject with contentUrl was found on this page.")
 
-            media_url = urljoin(str(response.url), str(video["contentUrl"]))
+            media_url = urljoin(page_url, str(video["contentUrl"]))
             media_parsed = urlparse(media_url)
             if media_parsed.scheme not in {"http", "https"}:
                 raise VePornExtractionError("The extracted media URL is not HTTP(S).")
 
             if validate_media:
-                await self._validate_media(client, media_url, referer=str(response.url))
+                await self._validate_media(client, media_url, referer=page_url)
 
             name = str(video.get("name") or self._title_from_url(parsed.path))
             thumbnail = video.get("thumbnailUrl")
@@ -162,9 +186,9 @@ class VePornExtractor:
             return ExtractedMedia(
                 title=name,
                 download_url=media_url,
-                source_page=str(response.url),
+                source_page=page_url,
                 duration=video.get("duration"),
-                thumbnail_url=urljoin(str(response.url), str(thumbnail)) if thumbnail else None,
+                thumbnail_url=urljoin(page_url, str(thumbnail)) if thumbnail else None,
                 is_direct=False,
             )
 
