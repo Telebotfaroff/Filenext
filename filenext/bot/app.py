@@ -19,6 +19,7 @@ from filenext.extractors.veporn import VePornExtractor
 log = logging.getLogger(__name__)
 pipeline: MediaPipeline | None = None
 user_locks: dict[int, asyncio.Lock] = {}
+active_processes: dict[int, set[asyncio.Task]] = {}
 global_job = asyncio.Semaphore(1)
 AUTO_REFRESH_SECONDS = 10
 MIN_EDIT_INTERVAL = 3.0
@@ -84,7 +85,7 @@ def _render(job: dict) -> str:
     if state.get("last_error"):
         lines += ["", f"<b>⚠️ Last error:</b> {html.escape(str(state['last_error'])[:180])}"]
     lines += ["", "<code>━━━━━━━━━━━━━━━━━━━━</code>"]
-    if job.get("finished") or phase in {"finished", "failed"}:
+    if job.get("finished") or phase in {"finished", "failed", "cancelled"}:
         lines.append("<i>Transfer session closed.</i>")
     else:
         lines.append(f"<i>Auto-refresh: {AUTO_REFRESH_SECONDS}s • Telegram-safe updates</i>")
@@ -92,7 +93,10 @@ def _render(job: dict) -> str:
 
 
 def _keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh status", callback_data="job_refresh")]])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Refresh status", callback_data="job_refresh"), InlineKeyboardButton("🛑 Cancel this", callback_data="job_cancel")],
+        [InlineKeyboardButton("🛑 Cancel ALL processes", callback_data="job_cancel_all")],
+    ])
 
 
 async def _edit_status(context: ContextTypes.DEFAULT_TYPE, job: dict, *, force: bool = False):
@@ -162,6 +166,57 @@ async def refresh_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         query,
         "Status refreshed." if changed else "Status was refreshed recently. Try again in a moment."
     )
+
+
+async def _cancel_tasks(user_id: int | None = None):
+    targets = []
+    for owner, tasks in list(active_processes.items()):
+        if user_id is not None and owner != user_id:
+            continue
+        for task in list(tasks):
+            if task is not asyncio.current_task() and not task.done():
+                task.cancel()
+                targets.append(task)
+    if targets:
+        await asyncio.gather(*targets, return_exceptions=True)
+    return len(targets)
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    count = await _cancel_tasks(update.effective_user.id)
+    await update.message.reply_text("Cancellation requested." if count else "You have no active process.")
+
+
+async def cancel_all_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    count = await _cancel_tasks()
+    await update.message.reply_text(f"Cancellation requested for {count} process(es)." if count else "No active processes.")
+
+
+async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    if query.data == "job_cancel_all":
+        count = await _cancel_tasks()
+        await _answer_callback_safely(query, f"Cancellation requested for {count} process(es).", show_alert=True)
+        return
+    if query.data == "job_cancel_user":
+        count = await _cancel_tasks(query.from_user.id)
+        await _answer_callback_safely(query, "Cancellation requested." if count else "No active process.", show_alert=True)
+        return
+    job = context.application.bot_data.get("active_statuses", {}).get(query.message.message_id if query.message else -1)
+    if not job or job.get("finished"):
+        await _answer_callback_safely(query, "This process is no longer active.", show_alert=True)
+        return
+    if query.from_user.id != job["owner_id"]:
+        await _answer_callback_safely(query, "Only the process owner can cancel it.", show_alert=True)
+        return
+    task = job.get("task")
+    if task and not task.done():
+        task.cancel()
+        await _answer_callback_safely(query, "Cancellation requested.", show_alert=True)
+    else:
+        await _answer_callback_safely(query, "This process is no longer running.", show_alert=True)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
