@@ -33,7 +33,7 @@ class PipelineCleanupTests(unittest.IsolatedAsyncioTestCase):
                         await pipeline.process("https://example.com/page")
                 else:
                     await pipeline.process("https://example.com/page")
-                files = list(Path(tmp).glob("*"))
+                files = [(file.name, file.read_bytes()) for file in Path(tmp).glob("*")]
                 return files
 
     async def test_successful_upload_deletes_local_video_by_default(self):
@@ -43,7 +43,7 @@ class PipelineCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def test_can_keep_successful_local_video(self):
         files = await self._run_pipeline(delete_after_upload=False)
         self.assertEqual(len(files), 1)
-        self.assertEqual(files[0].read_bytes(), b"video")
+        self.assertEqual(files[0][1], b"video")
 
     async def test_failed_upload_keeps_local_video_for_recovery(self):
         files = await self._run_pipeline(upload_error=RuntimeError("upload failed"))
