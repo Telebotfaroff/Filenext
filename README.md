@@ -1,48 +1,69 @@
-# FileNext
+# FileNext Downloader Bot
 
-Python project for extracting media metadata and handing direct media URLs to a downloader.
+A Python downloader pipeline with independent website adapters and FileNext chunked uploads. Telegram is only the control plane: the bot returns FileNext share links and never sends video files to Telegram.
 
-## VePorn extractor
+## Current capabilities
 
-The VePorn adapter supports:
+- VePorn page extraction via schema.org VideoObject JSON-LD.
+- Direct MP4/M4V/WebM/MOV URL handling.
+- Site adapters are registered independently; add another adapter without changing the downloader or uploader.
+- Streaming downloads to temporary disk in 1 MiB blocks.
+- FileNext chunked uploads with **4 parallel workers**, using the server-provided part size (benchmark baseline: 10 MiB).
+- Per-user one-job-at-a-time protection.
+- Temporary video files are removed after upload.
 
-- VePorn video pages using schema.org `VideoObject` JSON-LD.
-- Direct `.mp4` URLs hosted on VePorn domains; these bypass page extraction.
-- Optional media validation with a one-byte HTTP Range request. Validation does not download the full video.
-- Metadata including title, duration, and thumbnail URL.
+## Run
 
-Install dependencies:
+Python 3.11+ is recommended.
 
 ```bash
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env
 ```
 
-Example:
+Set `TELEGRAM_BOT_TOKEN` and `FILENEXT_API_KEY` in the process environment (or your host's secret manager). Then:
 
-```python
-import asyncio
-from filenext.extractors import VePornExtractor
-
-async def main():
-    media = await VePornExtractor().extract(
-        "https://veporn.com/intense-movie-night-129180"
-    )
-    print(media.title)
-    print(media.download_url)
-    print(media.duration)
-
-asyncio.run(main())
+```bash
+python -m filenext.bot.app
 ```
 
-For a known direct CDN MP4 URL, pass that URL to `extract()`; no page request or session cookie is needed. The returned `download_url` should be consumed by a streaming downloader rather than loaded fully into memory.
+Do not commit `.env` or credentials.
 
-## Low-memory server notes
+## Add another website
 
-The VePorn extractor is designed to keep memory independent of the video file size:
+1. Create `filenext/extractors/yoursite.py`.
+2. Implement a class inheriting `BaseExtractor` and set its supported `hosts`.
+3. Implement `async def extract(self, url) -> ExtractedMedia`, returning title, direct download URL and source page.
+4. Register it in `filenext/extractors/__init__.py` before the generic direct-media adapter.
+5. Add isolated tests under `tests/`.
 
-- HTML is streamed and capped at 2 MiB by default (`max_page_bytes` is configurable).
-- Media validation requests only `Range: bytes=0-0` and reads at most the first returned chunk.
-- Direct CDN MP4 URLs bypass page fetching and validation entirely.
-- The extractor does not download or buffer video content.
+The generic direct-file adapter is deliberately last so site-specific adapters get first chance to handle their own hosts.
 
-For the eventual downloader/uploader on a 2 GB instance, preserve this property end-to-end: stream fixed-size chunks (for example, 256 KiB–1 MiB), never use `response.content`, `response.read()`, `await response.aread()`, or collect chunks into a list for the complete video. Start with one active download and one active upload, then increase concurrency only after measuring peak RSS. Limit temporary disk usage separately; streaming to disk avoids RAM growth but still consumes storage.
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `TELEGRAM_BOT_TOKEN` | required | Telegram control bot |
+| `FILENEXT_API_KEY` | required | FileNext API authentication |
+| `UPLOAD_WORKERS` | 4 | Parallel FileNext parts (maximum 4) |
+| `LOG_LEVEL` | INFO | Logging level |
+
+The downloader streams to disk and does not hold the complete video in RAM. Four uploader workers each hold one part in memory; with 10 MiB parts this is approximately 40 MiB of part payload plus HTTP/runtime overhead. Only one job per user is allowed by the initial bot implementation.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## Architecture
+
+- `filenext/extractors/`: pluggable website adapters and registry.
+- `filenext/downloader.py`: bounded-memory streaming download.
+- `filenext/uploaders/filenext.py`: FileNext chunked uploader.
+- `filenext/pipeline.py`: extraction → download → upload orchestration.
+- `filenext/bot/`: Telegram control interface.
+
+The upload benchmark workflow is separate and manually triggered; it is not run automatically on every push.
