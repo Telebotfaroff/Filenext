@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import uuid
 from pathlib import Path
+from typing import Awaitable, Callable
 
 import httpx
 
@@ -52,13 +53,15 @@ class MediaPipeline:
         except (httpx.HTTPError, ValueError):
             return None
 
-    async def _process(self, url: str, *, with_thumbnail: bool):
+    async def _process(self, url: str, *, with_thumbnail: bool, progress_callback: Callable[[dict], Awaitable[None]] | None = None):
         media = await self.registry.extract(url)
+        if progress_callback:
+            await progress_callback({"phase":"download", "filename":safe_filename(media.title), "source_page":media.source_page})
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         filename = safe_filename(media.title)
         path = self.temp_dir / f"{uuid.uuid4().hex}_{filename}"
-        await download_to_file(media, path)
-        result = await self.uploader.upload(path, name=filename)
+        await download_to_file(media, path, progress_callback=progress_callback)
+        result = await self.uploader.upload(path, name=filename, progress_callback=progress_callback)
 
         # Delete only after FileNext confirms success; retain failed uploads for recovery.
         if self.delete_after_upload:
@@ -75,10 +78,10 @@ class MediaPipeline:
         async for page_number, video_urls in iterator(url):
             yield page_number, video_urls
 
-    async def process(self, url: str) -> UploadResult:
-        result, _ = await self._process(url, with_thumbnail=False)
+    async def process(self, url: str, *, progress_callback=None) -> UploadResult:
+        result, _ = await self._process(url, with_thumbnail=False, progress_callback=progress_callback)
         return result
 
-    async def process_with_thumbnail(self, url: str) -> tuple[UploadResult, bytes | None]:
+    async def process_with_thumbnail(self, url: str, *, progress_callback=None) -> tuple[UploadResult, bytes | None]:
         """Process media and return an optional bounded image for Telegram preview."""
-        return await self._process(url, with_thumbnail=True)
+        return await self._process(url, with_thumbnail=True, progress_callback=progress_callback)

@@ -1,14 +1,17 @@
-"""Minimal Telegram control bot; video files are never sent to Telegram."""
+"""Telegram control bot with throttled live download/upload status."""
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
+import time
 from io import BytesIO
 
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.error import BadRequest, RetryAfter, TelegramError
+from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 
 from filenext.pipeline import MediaPipeline
 from filenext.extractors.veporn import VePornExtractor
@@ -17,6 +20,119 @@ log = logging.getLogger(__name__)
 pipeline: MediaPipeline | None = None
 user_locks: dict[int, asyncio.Lock] = {}
 global_job = asyncio.Semaphore(1)
+AUTO_REFRESH_SECONDS = 10
+MIN_EDIT_INTERVAL = 3.0
+
+
+def _fmt_size(value: int | float | None) -> str:
+    if not value:
+        return "—"
+    amount = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if amount < 1024 or unit == "TiB":
+            return f"{amount:.2f} {unit}"
+        amount /= 1024
+    return f"{amount:.2f} TiB"
+
+
+def _fmt_time(seconds: float | int | None) -> str:
+    if seconds is None or seconds < 0:
+        return "Calculating…"
+    seconds = int(seconds)
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}h {minutes}m {secs}s" if hours else (f"{minutes}m {secs}s" if minutes else f"{secs}s")
+
+
+def _bar(done: int, total: int, width: int = 12) -> str:
+    ratio = min(1.0, done / total) if total > 0 else 0.0
+    filled = round(ratio * width)
+    return "▰" * filled + "▱" * (width - filled)
+
+
+def _render(job: dict) -> str:
+    state = job["state"]
+    phase = state.get("phase", "queued")
+    filename = html.escape(str(state.get("filename", "Waiting for extraction…"))[:100])
+    lines = ["<b>⚡ FILENEXT • TRANSFER CENTER</b>", "<code>━━━━━━━━━━━━━━━━━━━━</code>"]
+    if job.get("collection"):
+        lines += ["<b>🕷 Collection crawler</b>",
+                  f"├ Page scanned: <b>{state.get('pages', 0)}</b>",
+                  f"├ Posts discovered: <b>{state.get('discovered', 0)}</b>",
+                  f"├ Uploaded: <b>{state.get('uploaded', 0)}</b>",
+                  f"└ Failed: <b>{state.get('failed', 0)}</b>", ""]
+    lines += [f"<b>📁 File:</b> <code>{filename}</code>"]
+    if phase in {"download", "download_done"}:
+        done, total = int(state.get("bytes_done", 0)), int(state.get("bytes_total", 0))
+        pct = (done / total * 100) if total else 0
+        lines += ["", "<b>⬇️ DOWNLOAD</b>", f"<code>{_bar(done, total)}</code> <b>{pct:.1f}%</b>",
+                  f"├ Size: <b>{_fmt_size(done)} / {_fmt_size(total) if total else 'unknown'}</b>",
+                  f"├ Speed: <b>{_fmt_size(state.get('speed'))}/s</b>",
+                  f"└ ETA: <b>{_fmt_time(state.get('eta'))}</b>"]
+    elif phase == "upload":
+        done, total = int(state.get("bytes_done", 0)), int(state.get("bytes_total", 0))
+        pct = (done / total * 100) if total else 0
+        lines += ["", "<b>⬆️ FILENEXT UPLOAD</b>", f"<code>{_bar(done, total)}</code> <b>{pct:.1f}%</b>",
+                  f"├ Transferred: <b>{_fmt_size(done)} / {_fmt_size(total)}</b>",
+                  f"├ Speed: <b>{_fmt_size(state.get('speed'))}/s</b>",
+                  f"├ ETA: <b>{_fmt_time(state.get('eta'))}</b>",
+                  f"└ Parts: <b>{state.get('parts_done', 0)}/{state.get('parts_total', 0)}</b> • Workers: <b>{state.get('workers', 4)}</b>"]
+    elif phase == "crawling":
+        lines += ["", "<b>🕷 CRAWLING</b>", f"Scanning page <b>{state.get('pages', 0)}</b> • <b>{state.get('discovered', 0)}</b> posts discovered", "First-page posts are queued before later pages finish scanning."]
+    else:
+        lines += ["", f"<b>⏳ {html.escape(str(state.get('message', 'Preparing job…')))}</b>"]
+    if state.get("last_error"):
+        lines += ["", f"<b>⚠️ Last error:</b> {html.escape(str(state['last_error'])[:180])}"]
+    lines += ["", "<code>━━━━━━━━━━━━━━━━━━━━</code>", f"<i>Auto-refresh: {AUTO_REFRESH_SECONDS}s • Telegram-safe updates</i>"]
+    return "\n".join(lines)[:3900]
+
+
+def _keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh status", callback_data="job_refresh")]])
+
+
+async def _edit_status(context: ContextTypes.DEFAULT_TYPE, job: dict, *, force: bool = False):
+    now = time.monotonic()
+    if now - job["last_edit"] < (MIN_EDIT_INTERVAL if force else AUTO_REFRESH_SECONDS - 0.25):
+        return False
+    try:
+        await context.bot.edit_message_text(
+            chat_id=job["chat_id"], message_id=job["message_id"], text=_render(job),
+            parse_mode="HTML", reply_markup=_keyboard(), disable_web_page_preview=True,
+        )
+        job["last_edit"] = time.monotonic()
+        return True
+    except BadRequest as exc:
+        if "Message is not modified" in str(exc):
+            job["last_edit"] = now
+            return False
+        log.debug("Status edit rejected: %s", exc)
+    except RetryAfter as exc:
+        await asyncio.sleep(float(exc.retry_after) + 0.5)
+    except TelegramError:
+        log.exception("Could not refresh status message")
+    return False
+
+
+async def _auto_refresh(context: ContextTypes.DEFAULT_TYPE, job: dict):
+    while not job["finished"]:
+        await asyncio.sleep(AUTO_REFRESH_SECONDS)
+        if not job["finished"]:
+            await _edit_status(context, job)
+
+
+async def refresh_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    jobs = context.application.bot_data.get("active_statuses", {})
+    job = jobs.get(query.message.message_id)
+    if not job:
+        await query.answer("This job is no longer active.", show_alert=True)
+        return
+    if query.from_user.id != job["owner_id"]:
+        await query.answer("Only the person who started this job can refresh it.", show_alert=True)
+        return
+    changed = await _edit_status(context, job, force=True)
+    await query.answer("Status refreshed." if changed else "Status was refreshed recently. Try again in a moment.")
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -30,7 +146,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Commands:\n/start — introduction\n/help — help\n\n"
         "Send a video URL, direct video URL, VePorn category, or pornstar page to start a job. "
-        "When the website provides a thumbnail, it will appear as the Telegram preview."
+        "The live status shows crawl, download, and FileNext upload progress."
     )
 
 
@@ -47,79 +163,81 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Please send a valid HTTP(S) video URL.")
         return
 
-    status = await update.message.reply_text("Queued: waiting for the downloader…")
+    is_collection = VePornExtractor.is_collection_url(url)
+    job = {"chat_id": update.effective_chat.id, "message_id": 0, "owner_id": user_id,
+           "collection": is_collection, "finished": False, "last_edit": 0.0,
+           "state": {"phase": "queued", "message": "Waiting for the downloader…",
+                     "pages": 0, "discovered": 0, "uploaded": 0, "failed": 0}}
+    status = await update.message.reply_text(_render(job), parse_mode="HTML", reply_markup=_keyboard())
+    job["message_id"] = status.message_id
+    jobs = context.application.bot_data.setdefault("active_statuses", {})
+    jobs[status.message_id] = job
+    if len(jobs) > 50:
+        for old_id in list(jobs)[:-50]:
+            jobs.pop(old_id, None)
+    refresh_task = asyncio.create_task(_auto_refresh(context, job))
+
+    async def progress(data: dict):
+        job["state"].update(data)
+
     async with lock:
         async with global_job:
             try:
-                if VePornExtractor.is_collection_url(url):
-                    await status.edit_text("Scanning page 1 and starting downloads; later pages will be scanned in the background…")
+                if is_collection:
+                    job["state"].update(phase="crawling", message="Scanning first listing page…")
                     total = 0
                     async for page_number, video_urls in pipeline.iter_collection_pages(url):
-                        if page_number == 1:
-                            await status.edit_text(
-                                f"Found {len(video_urls)} video posts on page 1. Starting downloads; scanning later pages in the background…"
-                            )
-                        elif video_urls:
-                            await status.edit_text(
-                                f"Collection scan: page {page_number} found {len(video_urls)} more posts. "
-                                f"Completed/started: {total}. Continuing…"
-                            )
+                        state = job["state"]
+                        state.update(phase="crawling", pages=page_number, discovered=state.get("discovered", 0) + len(video_urls),
+                                     message=f"Page {page_number} scanned; processing discovered posts")
                         for video_url in video_urls:
                             try:
-                                result, thumbnail = await pipeline.process_with_thumbnail(video_url)
+                                state.update(phase="extracting", message=f"Extracting post {total + 1}")
+                                result, thumbnail = await pipeline.process_with_thumbnail(video_url, progress_callback=progress)
                                 total += 1
-                                caption = (
-                                    f"Upload complete ({total})!\n\nFile: {result.name}\n"
-                                    f"Size: {result.size / 1024 / 1024:.2f} MiB\n\n"
-                                    f"FileNext link: {result.share_url}"
-                                )
+                                state.update(phase="crawling", uploaded=total, message=f"Uploaded {total} video(s)")
+                                caption = (f"<b>✅ Upload complete ({total})</b>\n\n<b>File:</b> <code>{html.escape(result.name)}</code>\n"
+                                           f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}")
                                 if thumbnail:
                                     try:
-                                        await context.bot.send_photo(
-                                            chat_id=update.effective_chat.id,
-                                            photo=BytesIO(thumbnail), caption=caption[:1024],
-                                        )
+                                        await context.bot.send_photo(chat_id=update.effective_chat.id, photo=BytesIO(thumbnail), caption=caption[:1024], parse_mode="HTML")
                                     except Exception:
                                         log.exception("Could not send collection thumbnail preview")
-                                        await update.effective_chat.send_message(caption)
+                                        await update.effective_chat.send_message(caption, parse_mode="HTML", disable_web_page_preview=True)
                                 else:
-                                    await update.effective_chat.send_message(caption)
+                                    await update.effective_chat.send_message(caption, parse_mode="HTML", disable_web_page_preview=True)
                             except Exception as item_exc:
                                 log.exception("Collection item failed: %s", video_url)
-                                await update.effective_chat.send_message(
-                                    f"Post failed: {str(item_exc)[:350]}\n{video_url}"
-                                )
-                    await status.edit_text(f"Collection finished. Successfully uploaded {total} video(s).")
+                                state["failed"] = state.get("failed", 0) + 1
+                                state["last_error"] = str(item_exc)[:180]
+                    job["state"].update(phase="finished", message=f"Collection complete • {total} uploaded • {job['state'].get('failed', 0)} failed")
                 else:
-                    await status.edit_text("Processing: extracting metadata and downloading…")
-                    await context.bot.send_chat_action(
-                        chat_id=update.effective_chat.id, action=ChatAction.TYPING
-                    )
-                    result, thumbnail = await pipeline.process_with_thumbnail(url)
-                    caption = (
-                        f"Upload complete!\n\nFile: {result.name}\n"
-                        f"Size: {result.size / 1024 / 1024:.2f} MiB\n\n"
-                        f"FileNext link: {result.share_url}"
-                    )
+                    job["state"].update(phase="extracting", message="Extracting metadata…")
+                    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
+                    result, thumbnail = await pipeline.process_with_thumbnail(url, progress_callback=progress)
+                    job["state"].update(phase="finished", message="Upload complete")
+                    caption = (f"<b>✅ Upload complete</b>\n\n<b>File:</b> <code>{html.escape(result.name)}</code>\n"
+                               f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}")
                     if thumbnail:
                         try:
-                            await context.bot.send_photo(
-                                chat_id=update.effective_chat.id,
-                                photo=BytesIO(thumbnail),
-                                caption=caption[:1024],
-                            )
-                            await status.delete()
+                            await context.bot.send_photo(chat_id=update.effective_chat.id, photo=BytesIO(thumbnail), caption=caption[:1024], parse_mode="HTML")
                         except Exception:
                             log.exception("Could not send Telegram thumbnail preview")
-                            await status.edit_text(caption)
+                            await update.effective_chat.send_message(caption, parse_mode="HTML", disable_web_page_preview=True)
                     else:
-                        await status.edit_text(caption)
+                        await update.effective_chat.send_message(caption, parse_mode="HTML", disable_web_page_preview=True)
             except Exception as exc:
                 log.exception("Media job failed for user %s", user_id)
-                message = str(exc).replace(
-                    os.environ.get("FILENEXT_API_KEY", "___never_match___"), "[redacted]"
-                )
-                await status.edit_text(f"Job failed: {message[:700]}")
+                message = str(exc).replace(os.environ.get("FILENEXT_API_KEY", "___never_match___"), "[redacted]")
+                job["state"].update(phase="failed", message="Job failed", last_error=message[:350])
+            finally:
+                job["finished"] = True
+                wait = MIN_EDIT_INTERVAL - (time.monotonic() - job["last_edit"])
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                await _edit_status(context, job, force=True)
+                refresh_task.cancel()
+                await asyncio.gather(refresh_task, return_exceptions=True)
 
 
 def main():
@@ -133,6 +251,7 @@ def main():
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CallbackQueryHandler(refresh_status, pattern="^job_refresh$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
     log.info("FileNext bot starting; upload workers=%s delete_after_upload=%s", pipeline.uploader.workers, pipeline.delete_after_upload)
     app.run_polling(drop_pending_updates=True)

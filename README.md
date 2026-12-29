@@ -74,3 +74,8 @@ python -m unittest discover -s tests -v
 - `filenext/bot/`: Telegram control interface.
 
 The upload benchmark workflow is separate and manually triggered; it is not run automatically on every push.
+
+
+### Telegram live transfer notifications
+
+The bot maintains one compact status message per job with live crawling, download, and FileNext upload details. It displays the current filename, bytes transferred and total size, transfer speed, ETA, upload part counts/workers, and (for category/profile jobs) pages scanned, posts discovered, completed uploads, and failures. The status message refreshes automatically every 10 seconds and includes a **Refresh status** button for manual updates. Edits are throttled to avoid Telegram flood limits; videos themselves are still sent only to FileNext.

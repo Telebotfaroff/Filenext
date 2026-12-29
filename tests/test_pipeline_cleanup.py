@@ -20,7 +20,7 @@ class PipelineCleanupTests(unittest.IsolatedAsyncioTestCase):
             else:
                 uploader.upload.return_value = UploadResult("id", "https://videonext.in/s/id", "sample.mp4", 5)
 
-            async def fake_download(media, path):
+            async def fake_download(media, path, **kwargs):
                 Path(path).write_bytes(b"video")
                 return 5
 
