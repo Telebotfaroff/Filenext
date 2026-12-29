@@ -170,8 +170,12 @@ class VePornExtractor(BaseExtractor):
                             has_more = bool(cursor)
                             while has_more and page_number < 100:
                                 try:
+                                    # Merge the cursor into the endpoint's existing query.
+                                    # Passing params= to httpx.get() replaces existing filters
+                                    # such as category=asian or pornstar=lucy-mochi.
+                                    request_url = httpx.URL(api_url).copy_merge_params({"cursor": cursor})
                                     api_response = await client.get(
-                                        api_url, params={"cursor": cursor},
+                                        request_url,
                                         headers={"Referer": page_url, "Accept": "application/json"},
                                     )
                                     api_response.raise_for_status()
