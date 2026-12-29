@@ -1,4 +1,4 @@
-name: FileNext upload benchmark
+name: FileNext real-video upload test
 
 on:
   push:
@@ -11,81 +11,148 @@ permissions:
   contents: read
 
 jobs:
-  upload-test:
+  real-video-upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
     steps:
-      - name: Create synthetic test file
-        run: |
-          python - <<'PY'
-          import os
-          size = 5 * 1024 * 1024
-          with open("filenext-upload-test.bin", "wb") as f:
-              remaining = size
-              while remaining:
-                  chunk = os.urandom(min(1024 * 1024, remaining))
-                  f.write(chunk)
-                  remaining -= len(chunk)
-          print(f"Created synthetic test file: {size} bytes")
-          PY
+      - name: Install HTTP client
+        run: python -m pip install --disable-pip-version-check requests
 
-      - name: Upload to FileNext and measure speed
+      - name: Download real VePorn video and upload to FileNext
         env:
           FILENEXT_API_KEY: ${{ secrets.FILENEXT_API_KEY }}
         run: |
           python - <<'PY'
-          import json
           import os
           import sys
           import time
           import requests
 
-          key = os.environ.get("FILENEXT_API_KEY", "")
-          if not key:
-              print("ERROR: FILENEXT_API_KEY secret is missing.")
-              sys.exit(1)
+          API = "https://videonext.in/api/v1"
+          SOURCE = "https://cdn.veporn.com/videos/hqporner/intense-movie-night-129180.mp4"
+          FILE = "intense-movie-night-129180.mp4"
+          KEY = os.environ.get("FILENEXT_API_KEY", "")
+          if not KEY:
+              sys.exit("FILENEXT_API_KEY secret is missing.")
 
-          path = "filenext-upload-test.bin"
-          size = os.path.getsize(path)
-          endpoint = "https://videonext.in/api/v1/upload"
-          headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+          session = requests.Session()
+          session.headers.update({"User-Agent": "FileNext-Upload-Benchmark/1.0"})
+          download_start = time.perf_counter()
+          downloaded = 0
 
-          started = time.perf_counter()
+          print("Downloading actual VePorn MP4 (streamed in 1 MiB blocks)...", flush=True)
+          with session.get(SOURCE, stream=True, timeout=(20, 180)) as response:
+              response.raise_for_status()
+              expected = int(response.headers.get("Content-Length", "0"))
+              with open(FILE, "wb") as output:
+                  for block in response.iter_content(chunk_size=1024 * 1024):
+                      if block:
+                          output.write(block)
+                          downloaded += len(block)
+                          if downloaded % (20 * 1024 * 1024) < len(block):
+                              print(f"Downloaded {downloaded / 1024 / 1024:.1f} MiB", flush=True)
+
+          download_elapsed = time.perf_counter() - download_start
+          actual_size = os.path.getsize(FILE)
+          if actual_size == 0 or (expected and actual_size != expected):
+              sys.exit(f"Download size mismatch: expected={expected}, actual={actual_size}")
+
+          print(f"Download complete: {actual_size} bytes ({actual_size / 1024 / 1024:.2f} MiB)")
+          print(f"Download time: {download_elapsed:.2f}s")
+          if download_elapsed:
+              print(f"Download average: {actual_size / download_elapsed / 1024 / 1024:.2f} MiB/s")
+
+          auth = {"Authorization": f"Bearer {KEY}", "Accept": "application/json"}
+          name = "intense-movie-night-129180.mp4"
+
+          # Start a chunked upload (the source file is larger than FileNext's 100 MB simple limit).
+          start = session.post(
+              f"{API}/uploads",
+              headers={**auth, "Content-Type": "application/json"},
+              json={"name": name, "size": actual_size, "mime": "video/mp4"},
+              timeout=(20, 60),
+          )
+          print(f"FileNext start status: {start.status_code}")
+          if not start.ok:
+              print(start.text[:2000])
+              sys.exit("FileNext could not start the chunked upload.")
+          upload = start.json()
+          upload_id = upload["upload_id"]
+          part_size = int(upload["part_size"])
+          part_count = int(upload["part_count"])
+          urls = {int(p["part_number"]): p["url"] for p in upload.get("parts", [])}
+          already = {int(p["part_number"]) for p in upload.get("uploaded_parts", [])}
+          print(f"Chunked upload started: {part_count} parts, {part_size / 1024 / 1024:.2f} MiB per part")
+
+          upload_start = time.perf_counter()
+          sent = 0
           try:
-              with open(path, "rb") as stream:
-                  response = requests.post(
-                      endpoint,
-                      headers=headers,
-                      files={"file": ("filenext-upload-test.bin", stream, "application/octet-stream")},
-                      timeout=(20, 180),
-                  )
-              elapsed = time.perf_counter() - started
-          except requests.RequestException as exc:
-              print(f"Upload request failed: {type(exc).__name__}: {exc}")
-              sys.exit(1)
+              with open(FILE, "rb") as source:
+                  for number in range(1, part_count + 1):
+                      if number in already:
+                          continue
+                      source.seek((number - 1) * part_size)
+                      chunk = source.read(part_size)
+                      if not chunk:
+                          raise RuntimeError(f"Part {number} is unexpectedly empty")
 
-          print(f"HTTP status: {response.status_code}")
-          print(f"Test file size: {size} bytes ({size / 1024 / 1024:.2f} MiB)")
-          print(f"Elapsed: {elapsed:.2f} seconds")
-          if elapsed > 0:
-              print(f"Average upload rate: {size / elapsed / 1024 / 1024:.2f} MiB/s")
+                      for attempt in range(5):
+                          try:
+                              if number not in urls:
+                                  wanted = list(range(number, min(number + 20, part_count + 1)))
+                                  more = session.post(
+                                      f"{API}/uploads/{upload_id}/parts",
+                                      headers={**auth, "Content-Type": "application/json"},
+                                      json={"part_numbers": wanted},
+                                      timeout=(20, 60),
+                                  )
+                                  more.raise_for_status()
+                                  urls.update({int(p["part_number"]): p["url"] for p in more.json()["parts"]})
 
-          try:
-              data = response.json()
-          except ValueError:
-              data = {"raw_response": response.text[:2000]}
+                              # Signed storage URL: raw bytes only, no FileNext Authorization header.
+                              part_response = requests.put(urls[number], data=chunk, timeout=(30, 600))
+                              part_response.raise_for_status()
+                              sent += len(chunk)
+                              elapsed = time.perf_counter() - upload_start
+                              speed = sent / elapsed / 1024 / 1024 if elapsed else 0
+                              print(
+                                  f"Uploaded part {number}/{part_count} "
+                                  f"({sent / actual_size * 100:.1f}%, {speed:.2f} MiB/s)",
+                                  flush=True,
+                              )
+                              break
+                          except requests.RequestException:
+                              urls.pop(number, None)
+                              if attempt == 4:
+                                  raise
+                              time.sleep(2 * (attempt + 1))
 
-          if isinstance(data, dict):
-              # Print response fields but never print request headers or credentials.
-              safe = {}
-              for name in ("success", "status", "message", "error", "id", "upload_id",
-                           "file_id", "name", "size", "share_url", "url", "download_url",
-                           "data"):
-                  if name in data:
-                      safe[name] = data[name]
-              print("FileNext response:")
-              print(json.dumps(safe or data, indent=2)[:6000])
+              finish = session.post(
+                  f"{API}/uploads/{upload_id}/complete",
+                  headers=auth,
+                  timeout=(20, 300),
+              )
+              print(f"FileNext complete status: {finish.status_code}")
+              if not finish.ok:
+                  print(finish.text[:3000])
+                  raise RuntimeError("FileNext did not complete the upload.")
 
-          if not response.ok:
-              sys.exit(1)
+              result = finish.json()
+              upload_elapsed = time.perf_counter() - upload_start
+              print("\n=== REAL VIDEO UPLOAD RESULT ===")
+              print(f"File: {result.get('name', name)}")
+              print(f"File size: {result.get('size', actual_size)} bytes")
+              print(f"Upload time: {upload_elapsed:.2f}s")
+              if upload_elapsed:
+                  print(f"Average upload speed: {actual_size / upload_elapsed / 1024 / 1024:.2f} MiB/s")
+              print(f"File ID: {result.get('file_id', 'not returned')}")
+              print(f"Share URL: {result.get('share_url', 'not returned')}")
+          except Exception:
+              # Keep upload_id in the log for recovery, but never print signed part URLs or the API key.
+              print(f"Chunked upload did not finish. FileNext upload_id: {upload_id}", flush=True)
+              raise
           PY
+
+      - name: Remove downloaded test video
+        if: always()
+        run: rm -f intense-movie-night-129180.mp4
