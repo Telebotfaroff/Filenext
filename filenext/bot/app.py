@@ -202,7 +202,7 @@ async def _collect_system_stats() -> dict:
 
 
 def _render_system_stats(stats: dict) -> str:
-    return "\\n".join([
+    return "\n".join([
         "<b>🖥️ FILENEXT • SYSTEM MONITOR</b>",
         "<code>━━━━━━━━━━━━━━━━━━━━</code>",
         "<b>⚙️ CPU USAGE</b>",
