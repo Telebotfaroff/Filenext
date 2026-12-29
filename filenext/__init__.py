@@ -1,0 +1,1 @@
+"""FileNext bot package."""
