@@ -110,6 +110,56 @@ class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
             (2, ["https://veporn.com/second-scene-102"]),
         ])
 
+    async def test_cursor_pagination_preserves_collection_filters(self):
+        from urllib.parse import parse_qs
+
+        cases = [
+            ("https://veporn.com/category/asian", "category", "asian"),
+            ("https://veporn.com/pornstar/lucy-mochi", "pornstar", "lucy-mochi"),
+        ]
+        for page_url, filter_name, filter_value in cases:
+            with self.subTest(page_url=page_url):
+                api_url = f"https://veporn.com/api/videos?{filter_name}={filter_value}&sort=newest"
+                requests = []
+
+                async def handler(request):
+                    requests.append(request.url)
+                    cursor = parse_qs(request.url.query.decode()).get("cursor", [None])[0]
+                    if cursor == "cursor-one":
+                        return httpx.Response(
+                            200,
+                            json={"data": [], "nextCursor": "cursor-two", "hasMore": True},
+                            request=request,
+                        )
+                    if cursor == "cursor-two":
+                        return httpx.Response(
+                            200,
+                            json={"data": [{"slug": "filtered-scene-123"}],
+                                  "nextCursor": None, "hasMore": False},
+                            request=request,
+                        )
+                    raise AssertionError(f"Unexpected cursor request: {request.url}")
+
+                extractor = VePornExtractor(transport=httpx.MockTransport(handler))
+
+                async def fake_listing(client, url):
+                    return [], [], (api_url, "cursor-one")
+
+                extractor._fetch_listing = fake_listing
+                pages = [
+                    item async for item in extractor.iter_collection_pages(page_url)
+                ]
+
+                self.assertEqual(len(requests), 2)
+                for request_url in requests:
+                    query = parse_qs(request_url.query.decode())
+                    self.assertEqual(query.get(filter_name), [filter_value])
+                    self.assertEqual(query.get("sort"), ["newest"])
+                self.assertEqual(
+                    pages[-1][1],
+                    ["https://veporn.com/filtered-scene-123"],
+                )
+
     async def test_page_size_is_bounded(self):
         async def handler(request):
             return httpx.Response(200, text=HTML, headers={"content-type": "text/html; charset=utf-8"}, request=request)
