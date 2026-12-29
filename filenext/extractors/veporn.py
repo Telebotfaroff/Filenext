@@ -184,9 +184,10 @@ class VePornExtractor:
                         f"Extracted URL does not look like video (content-type: {content_type or 'unknown'})."
                     )
                 # Read at most one byte. Never buffer the complete media file.
-                async for chunk in response.aiter_raw():
-                    if chunk:
-                        break
+                if not response.is_stream_consumed:
+                    async for chunk in response.aiter_raw():
+                        if chunk:
+                            break
         except httpx.HTTPError as exc:
             raise VePornExtractionError(f"Could not validate media URL: {exc}") from exc
 
