@@ -1,10 +1,6 @@
 name: FileNext real-video upload test
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/filenext-upload-test.yml"
   workflow_dispatch:
 
 permissions:
@@ -26,6 +22,8 @@ jobs:
           import os
           import sys
           import time
+          import threading
+          from concurrent.futures import ThreadPoolExecutor, as_completed
           import requests
 
           API = "https://videonext.in/api/v1"
@@ -84,48 +82,76 @@ jobs:
           already = {int(p["part_number"]) for p in upload.get("uploaded_parts", [])}
           print(f"Chunked upload started: {part_count} parts, {part_size / 1024 / 1024:.2f} MiB per part")
 
+          # Upload independent parts concurrently. Start conservatively at 4 workers.
+          WORKERS = 4
           upload_start = time.perf_counter()
+          progress_lock = threading.Lock()
           sent = 0
-          try:
+
+          # Fetch signed URLs in batches before starting the workers (API allows up to 100 per call).
+          missing = [n for n in range(1, part_count + 1) if n not in already and n not in urls]
+          for offset in range(0, len(missing), 100):
+              batch = missing[offset:offset + 100]
+              more = session.post(
+                  f"{API}/uploads/{upload_id}/parts",
+                  headers={**auth, "Content-Type": "application/json"},
+                  json={"part_numbers": batch},
+                  timeout=(20, 60),
+              )
+              more.raise_for_status()
+              urls.update({int(p["part_number"]): p["url"] for p in more.json()["parts"]})
+
+          pending = [n for n in range(1, part_count + 1) if n not in already]
+          print(f"Uploading {len(pending)} remaining parts with {WORKERS} parallel workers.", flush=True)
+
+          def upload_part(number):
+              # Each worker owns its own file handle; no shared seek/read race.
               with open(FILE, "rb") as source:
-                  for number in range(1, part_count + 1):
-                      if number in already:
-                          continue
-                      source.seek((number - 1) * part_size)
-                      chunk = source.read(part_size)
-                      if not chunk:
-                          raise RuntimeError(f"Part {number} is unexpectedly empty")
+                  source.seek((number - 1) * part_size)
+                  chunk = source.read(part_size)
+              if not chunk:
+                  raise RuntimeError(f"Part {number} is unexpectedly empty")
 
-                      for attempt in range(5):
-                          try:
-                              if number not in urls:
-                                  wanted = list(range(number, min(number + 20, part_count + 1)))
-                                  more = session.post(
-                                      f"{API}/uploads/{upload_id}/parts",
-                                      headers={**auth, "Content-Type": "application/json"},
-                                      json={"part_numbers": wanted},
-                                      timeout=(20, 60),
-                                  )
-                                  more.raise_for_status()
-                                  urls.update({int(p["part_number"]): p["url"] for p in more.json()["parts"]})
+              for attempt in range(5):
+                  try:
+                      signed_url = urls.get(number)
+                      if not signed_url:
+                          raise RuntimeError(f"No signed URL returned for part {number}")
+                      # Signed storage URL: raw bytes only, no FileNext Authorization header.
+                      response = requests.put(signed_url, data=chunk, timeout=(30, 600))
+                      response.raise_for_status()
+                      return number, len(chunk)
+                  except requests.RequestException:
+                      if attempt == 4:
+                          raise
+                      # Refresh only this part's signed URL after a failed attempt.
+                      time.sleep(1 + attempt)
+                      refreshed = session.post(
+                          f"{API}/uploads/{upload_id}/parts",
+                          headers={**auth, "Content-Type": "application/json"},
+                          json={"part_numbers": [number]},
+                          timeout=(20, 60),
+                      )
+                      refreshed.raise_for_status()
+                      parts = refreshed.json().get("parts", [])
+                      if not parts:
+                          raise RuntimeError(f"FileNext returned no refreshed URL for part {number}")
+                      urls[number] = parts[0]["url"]
 
-                              # Signed storage URL: raw bytes only, no FileNext Authorization header.
-                              part_response = requests.put(urls[number], data=chunk, timeout=(30, 600))
-                              part_response.raise_for_status()
-                              sent += len(chunk)
-                              elapsed = time.perf_counter() - upload_start
-                              speed = sent / elapsed / 1024 / 1024 if elapsed else 0
-                              print(
-                                  f"Uploaded part {number}/{part_count} "
-                                  f"({sent / actual_size * 100:.1f}%, {speed:.2f} MiB/s)",
-                                  flush=True,
-                              )
-                              break
-                          except requests.RequestException:
-                              urls.pop(number, None)
-                              if attempt == 4:
-                                  raise
-                              time.sleep(2 * (attempt + 1))
+          try:
+              with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+                  futures = {pool.submit(upload_part, number): number for number in pending}
+                  for future in as_completed(futures):
+                      number, size = future.result()
+                      with progress_lock:
+                          sent += size
+                          elapsed = time.perf_counter() - upload_start
+                          speed = sent / elapsed / 1024 / 1024 if elapsed else 0
+                          print(
+                              f"Uploaded part {number}/{part_count} "
+                              f"({sent / actual_size * 100:.1f}%, {speed:.2f} MiB/s)",
+                              flush=True,
+                          )
 
               finish = session.post(
                   f"{API}/uploads/{upload_id}/complete",
