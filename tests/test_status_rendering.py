@@ -24,8 +24,10 @@ class StatusRenderingTests(unittest.TestCase):
 
     def test_refresh_keyboard_has_manual_refresh_button(self):
         keyboard = _keyboard()
-        self.assertEqual(len(keyboard.inline_keyboard), 1)
+        self.assertEqual(len(keyboard.inline_keyboard), 2)
         self.assertEqual(keyboard.inline_keyboard[0][0].callback_data, "job_refresh")
+        self.assertEqual(keyboard.inline_keyboard[0][1].callback_data, "job_cancel")
+        self.assertEqual(keyboard.inline_keyboard[1][0].callback_data, "job_cancel_all")
 
 
 if __name__ == "__main__":
