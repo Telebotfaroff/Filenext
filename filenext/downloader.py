@@ -29,7 +29,7 @@ async def download_to_file(media: ExtractedMedia, destination: Path, *, chunk_by
                                 await progress_callback({"phase": "download", "bytes_done": total, "bytes_total": expected, "speed": speed, "eta": (expected-total)/speed if expected > total and speed else None})
         if total == 0: raise DownloadError("The source returned an empty file.")
         return total
-    except Exception:
+    except BaseException:
         try: destination.unlink(missing_ok=True)
         except OSError: pass
         raise
