@@ -71,7 +71,6 @@ class VePornExtractor(BaseExtractor):
                 try:
                     async with client.stream("GET",media_url,headers={"Range":"bytes=0-0","Referer":page_url}) as probe:
                         if probe.status_code not in {200,206}: raise ExtractionError(f"Media validation failed: HTTP {probe.status_code}.")
-                        async for _ in probe.aiter_raw(): break
                 except httpx.HTTPError as exc: raise ExtractionError(f"Could not validate media URL: {exc}") from exc
             thumb=video.get("thumbnailUrl")
             if isinstance(thumb,list): thumb=thumb[0] if thumb else None
