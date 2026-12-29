@@ -67,6 +67,14 @@ class MediaPipeline:
         thumbnail = await self._fetch_thumbnail(media.thumbnail_url) if with_thumbnail else None
         return result, thumbnail
 
+    async def iter_collection_pages(self, url: str):
+        extractor = self.registry.resolve(url)
+        iterator = getattr(extractor, "iter_collection_pages", None)
+        if not iterator:
+            raise ValueError("This website does not support category or profile collections.")
+        async for page_number, video_urls in iterator(url):
+            yield page_number, video_urls
+
     async def process(self, url: str) -> UploadResult:
         result, _ = await self._process(url, with_thumbnail=False)
         return result
@@ -74,3 +82,4 @@ class MediaPipeline:
     async def process_with_thumbnail(self, url: str) -> tuple[UploadResult, bytes | None]:
         """Process media and return an optional bounded image for Telegram preview."""
         return await self._process(url, with_thumbnail=True)
+{­²Ö­ºÍ

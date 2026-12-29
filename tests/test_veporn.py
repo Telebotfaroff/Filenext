@@ -88,6 +88,28 @@ class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.download_url, "https://cdn.veporn.com/video.mp4")
 
 
+    async def test_collection_yields_first_page_then_discovers_later_pages(self):
+        page_one = """
+        <a class="video-title" href="/first-scene-101">First</a>
+        <a href="/category/babe/page/2" class="next page-numbers" rel="next">Next</a>
+        """
+        page_two = """
+        <a class="video-title" href="/second-scene-102">Second</a>
+        """
+        async def handler(request):
+            body = page_one if request.url.path == "/category/babe" else page_two
+            return httpx.Response(200, text=body, headers={"content-type": "text/html; charset=utf-8"}, request=request)
+
+        extractor = VePornExtractor(transport=httpx.MockTransport(handler))
+        pages = []
+        async for page_number, urls in extractor.iter_collection_pages("https://veporn.com/category/babe"):
+            pages.append((page_number, urls))
+
+        self.assertEqual(pages, [
+            (1, ["https://veporn.com/first-scene-101"]),
+            (2, ["https://veporn.com/second-scene-102"]),
+        ])
+
     async def test_page_size_is_bounded(self):
         async def handler(request):
             return httpx.Response(200, text=HTML, headers={"content-type": "text/html; charset=utf-8"}, request=request)
@@ -103,3 +125,4 @@ class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+{­²Ö­ºÍ

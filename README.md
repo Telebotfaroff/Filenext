@@ -4,7 +4,9 @@ A Python downloader pipeline with independent website adapters and FileNext chun
 
 ## Current capabilities
 
-- VePorn page extraction via schema.org VideoObject JSON-LD.
+- VePorn single-video extraction via schema.org VideoObject JSON-LD.
+- VePorn category (`/category/...`) and pornstar (`/pornstar/...`) collection scraping with paginated discovery.
+- Collection mode starts downloading posts found on page 1 while a bounded background scanner discovers later pages; videos are downloaded and uploaded sequentially to keep disk/RAM usage controlled.
 - Direct MP4/M4V/WebM/MOV URL handling.
 - Site adapters are registered independently; add another adapter without changing the downloader or uploader.
 - Streaming downloads to temporary disk in 1 MiB blocks.
@@ -30,6 +32,10 @@ python -m filenext.bot.app
 ```
 
 Do not commit `.env` or credentials.
+
+## VePorn collections
+
+Send a VePorn category or pornstar listing URL (for example `/category/babe` or `/pornstar/blake-blossom`). The bot extracts video-post links from the first listing page and immediately starts processing them. While those videos are downloading/uploading, a background task follows pagination and queues newly discovered post URLs. Duplicate posts are skipped. Each post is processed one at a time and its FileNext link is returned in Telegram. The scanner is bounded to 100 listing pages per request; a failed later page does not discard posts already found.
 
 ## Add another website
 

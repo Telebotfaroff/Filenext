@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import asyncio
+import re
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urldefrag
 
 import httpx
 
@@ -20,12 +22,17 @@ class _PageMetadata(HTMLParser):
         self.parts = []
         self.docs = []
         self.images = {}
+        self.links = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag.lower() == "script" and "ld+json" in attrs.get("type", "").lower():
             self.active = True
             self.parts = []
+        elif tag.lower() == "a" and attrs.get("href"):
+            self.links.append((attrs.get("href"), attrs.get("rel", ""), attrs.get("class", ""), ""))
+        elif tag.lower() == "link" and attrs.get("href"):
+            self.links.append((attrs.get("href"), attrs.get("rel", ""), attrs.get("class", ""), ""))
         elif tag.lower() == "meta":
             key = (attrs.get("property") or attrs.get("name") or "").lower()
             value = attrs.get("content")
@@ -65,6 +72,98 @@ class VePornExtractor(BaseExtractor):
         self.max_page_bytes = max_page_bytes
         self.transport = transport
         self.user_agent = user_agent or "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36"
+
+    @staticmethod
+    def is_collection_url(url: str) -> bool:
+        path = urlparse(url).path.lower().rstrip("/")
+        return path.startswith("/category/") or path.startswith("/pornstar/")
+
+    async def _fetch_listing(self, client: httpx.AsyncClient, url: str):
+        async with client.stream("GET", url) as response:
+            response.raise_for_status()
+            page = bytearray()
+            async for block in response.aiter_bytes():
+                if len(page) + len(block) > self.max_page_bytes:
+                    raise ExtractionError("VePorn listing page exceeds the configured size limit.")
+                page.extend(block)
+            final_url = str(response.url)
+            encoding = response.encoding or "utf-8"
+        parser = _PageMetadata()
+        parser.feed(bytes(page).decode(encoding, errors="replace"))
+        videos, next_pages = [], []
+        for href, rel, css, _ in parser.links:
+            absolute, _ = urldefrag(urljoin(final_url, href))
+            parsed = urlparse(absolute)
+            if parsed.hostname not in {"veporn.com", "www.veporn.com"}:
+                continue
+            path = parsed.path.rstrip("/")
+            reserved = ("/category/", "/pornstar/", "/page/", "/tag/", "/search/")
+            looks_like_post = bool(re.search(r"-\d+$", path)) or any(
+                token in css.lower() for token in ("video", "post", "entry", "item-title")
+            )
+            if looks_like_post and not any(part in path.lower() for part in reserved) and not path.lower().endswith((".mp4", ".m4v", ".webm", ".mov")):
+                videos.append(absolute)
+            elif ("next" in rel.lower().split() or "next" in css.lower()
+                  or re.search(r"/page/\d+/?$", parsed.path)
+                  or "page=" in parsed.query.lower()):
+                next_pages.append(absolute)
+        # Preserve order while removing duplicate cards and pagination links.
+        videos = list(dict.fromkeys(videos))
+        next_pages = list(dict.fromkeys(next_pages))
+        return videos, next_pages
+
+    async def iter_collection_pages(self, url: str):
+        """Yield listing pages while a bounded producer scans later pages in background."""
+        if not self.is_collection_url(url) or not self.matches(url):
+            raise ExtractionError("URL is not a supported VePorn category or pornstar page.")
+        headers = {"User-Agent": self.user_agent, "Accept": "text/html,application/xhtml+xml"}
+        queue: asyncio.Queue = asyncio.Queue(maxsize=2)
+        sentinel = object()
+
+        async def produce():
+            seen_pages, seen_videos = set(), set()
+            pending = [url]
+            page_number = 0
+            try:
+                async with httpx.AsyncClient(headers=headers, follow_redirects=True,
+                    timeout=httpx.Timeout(self.timeout, connect=8), transport=self.transport) as client:
+                    while pending and page_number < 100:
+                        page_url = pending.pop(0)
+                        if page_url in seen_pages:
+                            continue
+                        seen_pages.add(page_url)
+                        try:
+                            videos, next_pages = await self._fetch_listing(client, page_url)
+                        except Exception as exc:
+                            if page_number == 0:
+                                raise
+                            # A later page failure should not discard already discovered videos.
+                            break
+                        fresh = [item for item in videos if item not in seen_videos]
+                        seen_videos.update(fresh)
+                        page_number += 1
+                        await queue.put((page_number, fresh))
+                        for next_url in next_pages:
+                            if next_url not in seen_pages and next_url not in pending:
+                                pending.append(next_url)
+            except Exception as exc:
+                await queue.put(exc)
+            finally:
+                await queue.put(sentinel)
+
+        task = asyncio.create_task(produce())
+        try:
+            while True:
+                item = await queue.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def extract(self, url: str, *, validate_media: bool = True) -> ExtractedMedia:
         parsed = urlparse(url)
