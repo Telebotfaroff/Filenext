@@ -179,24 +179,221 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def _collection_keyboard(message_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬇️ Download all", callback_data=f"collection_all:{message_id}")],
+        [InlineKeyboardButton("🎯 Custom video count", callback_data=f"collection_custom:{message_id}")],
+    ])
+
+
+async def _send_collection_status(context, chat_id: int, urls: list[str], page_count: int):
+    message = await context.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            "<b>🕷 COLLECTION READY</b>\n\n"
+            f"📄 Pages available: <b>{page_count}</b>\n"
+            f"🎬 Videos found: <b>{len(urls)}</b>\n\n"
+            "Choose how many videos to download."
+        ),
+        parse_mode="HTML",
+        reply_markup=await _collection_keyboard(0),
+    )
+    # Callback data uses the actual message ID so each selection is tied to this scan.
+    await message.edit_reply_markup(reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬇️ Download all", callback_data=f"collection_all:{message.message_id}")],
+        [InlineKeyboardButton("🎯 Custom video count", callback_data=f"collection_custom:{message.message_id}")],
+    ]))
+    context.application.bot_data.setdefault("collection_choices", {})[message.message_id] = {
+        "chat_id": chat_id, "urls": urls, "page_count": page_count,
+        "created_at": time.monotonic(),
+    }
+    return message
+
+
+async def _run_collection_download(context, *, chat_id: int, user_id: int, urls: list[str]):
+    lock = user_locks.setdefault(user_id, asyncio.Lock())
+    if lock.locked():
+        await context.bot.send_message(chat_id=chat_id, text="You already have a job running. Please wait for it to finish.")
+        return
+    job = {
+        "chat_id": chat_id, "message_id": 0, "owner_id": user_id,
+        "collection": True, "finished": False, "last_edit": 0.0,
+        "state": {"phase": "queued", "message": "Waiting for the downloader…",
+                  "pages": 0, "discovered": len(urls), "uploaded": 0, "failed": 0},
+    }
+    status = await context.bot.send_message(chat_id=chat_id, text=_render(job), parse_mode="HTML", reply_markup=_keyboard())
+    job["message_id"] = status.message_id
+    jobs = context.application.bot_data.setdefault("active_statuses", {})
+    jobs[status.message_id] = job
+    refresh_task = asyncio.create_task(_auto_refresh(context, job))
+
+    async def progress(data: dict):
+        job["state"].update(data)
+
+    async with lock:
+        async with global_job:
+            try:
+                for index, video_url in enumerate(urls, 1):
+                    state = job["state"]
+                    try:
+                        state.update(phase="extracting", message=f"Extracting video {index} of {len(urls)}")
+                        result, thumbnail = await pipeline.process_with_thumbnail(video_url, progress_callback=progress)
+                        state.update(phase="crawling", uploaded=index, message=f"Uploaded {index} of {len(urls)}")
+                        caption = (
+                            f"<b>✅ Upload complete ({index}/{len(urls)})</b>\n\n"
+                            f"<b>File:</b> <code>{html.escape(result.name)}</code>\n"
+                            f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}"
+                        )
+                        if thumbnail:
+                            try:
+                                await context.bot.send_photo(chat_id=chat_id, photo=BytesIO(thumbnail),
+                                                             caption=caption[:1024], parse_mode="HTML")
+                            except Exception:
+                                log.exception("Could not send collection thumbnail preview")
+                                await context.bot.send_message(chat_id=chat_id, text=caption,
+                                                               parse_mode="HTML", disable_web_page_preview=True)
+                        else:
+                            await context.bot.send_message(chat_id=chat_id, text=caption,
+                                                           parse_mode="HTML", disable_web_page_preview=True)
+                    except Exception as item_exc:
+                        log.exception("Collection item failed: %s", video_url)
+                        state["failed"] = state.get("failed", 0) + 1
+                        state["last_error"] = str(item_exc)[:180]
+                job["state"].update(
+                    phase="finished",
+                    message=f"Collection complete • {job['state'].get('uploaded', 0)} uploaded • {job['state'].get('failed', 0)} failed",
+                )
+            except Exception as exc:
+                log.exception("Collection download failed")
+                job["state"].update(phase="failed", message="Collection download failed", last_error=str(exc)[:300])
+            finally:
+                job["finished"] = True
+                wait = MIN_EDIT_INTERVAL - (time.monotonic() - job["last_edit"])
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                await _edit_status(context, job, force=True)
+                refresh_task.cancel()
+                await asyncio.gather(refresh_task, return_exceptions=True)
+
+
+async def collection_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    try:
+        action, raw_id = query.data.split(":", 1)
+        message_id = int(raw_id)
+    except (ValueError, AttributeError):
+        await _answer_callback_safely(query, "Invalid collection selection.", show_alert=True)
+        return
+    choices = context.application.bot_data.get("collection_choices", {})
+    choice = choices.get(message_id)
+    if not choice:
+        await _answer_callback_safely(query, "This collection selection has expired.", show_alert=True)
+        return
+    if query.from_user.id in user_locks and user_locks[query.from_user.id].locked():
+        await _answer_callback_safely(query, "You already have a job running.", show_alert=True)
+        return
+    urls = choice["urls"]
+    if action == "collection_custom":
+        context.application.bot_data.setdefault("pending_collection_counts", {})[query.from_user.id] = {
+            **choice, "selection_message_id": message_id,
+        }
+        await _answer_callback_safely(query, "Send the number of videos you want.")
+        await query.message.reply_text(
+            f"🎯 Send a number from 1 to {len(urls)}.\n"
+            "Example: <code>25</code>",
+            parse_mode="HTML",
+        )
+        return
+    if action == "collection_all":
+        context.application.bot_data.get("collection_choices", {}).pop(message_id, None)
+        await _answer_callback_safely(query, f"Starting all {len(urls)} videos.")
+        await query.message.edit_reply_markup(reply_markup=None)
+        asyncio.create_task(_run_collection_download(
+            context, chat_id=choice["chat_id"], user_id=query.from_user.id, urls=urls,
+        ))
+
+
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text:
         return
     user_id = update.effective_user.id
+    text = update.message.text.strip()
+
+    pending = context.application.bot_data.get("pending_collection_counts", {}).get(user_id)
+    if pending:
+        try:
+            count = int(text)
+        except ValueError:
+            await update.message.reply_text("Please send a whole number, for example 25.")
+            return
+        total = len(pending["urls"])
+        if count < 1 or count > total:
+            await update.message.reply_text(f"Choose a number between 1 and {total}.")
+            return
+        context.application.bot_data["pending_collection_counts"].pop(user_id, None)
+        context.application.bot_data.get("collection_choices", {}).pop(pending["selection_message_id"], None)
+        await update.message.reply_text(f"✅ Selected {count} of {total} videos. Starting download…")
+        asyncio.create_task(_run_collection_download(
+            context, chat_id=pending["chat_id"], user_id=user_id, urls=pending["urls"][:count],
+        ))
+        return
+
     lock = user_locks.setdefault(user_id, asyncio.Lock())
     if lock.locked():
         await update.message.reply_text("You already have a job running. Please wait for it to finish.")
         return
-    url = update.message.text.strip()
+    url = text
     if not url.startswith(("http://", "https://")):
         await update.message.reply_text("Please send a valid HTTP(S) video URL.")
         return
 
-    is_collection = VePornExtractor.is_collection_url(url)
+    if VePornExtractor.is_collection_url(url):
+        async with lock:
+            scan = await update.message.reply_text("🕷 Scanning collection pages…\n\nNo downloads will start until you choose an option.")
+            urls, page_count = [], 0
+            last_edit = 0.0
+            try:
+                async for page_number, page_urls in pipeline.iter_collection_pages(url):
+                    page_count = page_number
+                    urls.extend(page_urls)
+                    now = time.monotonic()
+                    if now - last_edit >= AUTO_REFRESH_SECONDS:
+                        await scan.edit_text(
+                            f"🕷 <b>Scanning collection…</b>\n\n"
+                            f"📄 Pages scanned: <b>{page_count}</b>\n"
+                            f"🎬 Videos found: <b>{len(urls)}</b>\n\n"
+                            "No downloads have started.",
+                            parse_mode="HTML",
+                        )
+                        last_edit = now
+                if not urls:
+                    await scan.edit_text("No videos were found in this collection.")
+                    return
+                await scan.edit_text(
+                    f"🕷 <b>COLLECTION SCAN COMPLETE</b>\n\n"
+                    f"📄 Pages available: <b>{page_count}</b>\n"
+                    f"🎬 Videos found: <b>{len(urls)}</b>\n\n"
+                    "Choose how many videos to download.",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("⬇️ Download all", callback_data=f"collection_all:{scan.message_id}")],
+                        [InlineKeyboardButton("🎯 Custom video count", callback_data=f"collection_custom:{scan.message_id}")],
+                    ]),
+                )
+                context.application.bot_data.setdefault("collection_choices", {})[scan.message_id] = {
+                    "chat_id": update.effective_chat.id, "urls": urls,
+                    "page_count": page_count, "created_at": time.monotonic(),
+                }
+            except Exception as exc:
+                log.exception("Collection scan failed")
+                await scan.edit_text(f"Collection scan failed: {html.escape(str(exc)[:300])}")
+        return
+
     job = {"chat_id": update.effective_chat.id, "message_id": 0, "owner_id": user_id,
-           "collection": is_collection, "finished": False, "last_edit": 0.0,
-           "state": {"phase": "queued", "message": "Waiting for the downloader…",
-                     "pages": 0, "discovered": 0, "uploaded": 0, "failed": 0}}
+           "collection": False, "finished": False, "last_edit": 0.0,
+           "state": {"phase": "queued", "message": "Waiting for the downloader…"}}
     status = await update.message.reply_text(_render(job), parse_mode="HTML", reply_markup=_keyboard())
     job["message_id"] = status.message_id
     jobs = context.application.bot_data.setdefault("active_statuses", {})
@@ -212,49 +409,23 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async with lock:
         async with global_job:
             try:
-                if is_collection:
-                    job["state"].update(phase="crawling", message="Scanning first listing page…")
-                    total = 0
-                    async for page_number, video_urls in pipeline.iter_collection_pages(url):
-                        state = job["state"]
-                        state.update(phase="crawling", pages=page_number, discovered=state.get("discovered", 0) + len(video_urls),
-                                     message=f"Page {page_number} scanned; processing discovered posts")
-                        for video_url in video_urls:
-                            try:
-                                state.update(phase="extracting", message=f"Extracting post {total + 1}")
-                                result, thumbnail = await pipeline.process_with_thumbnail(video_url, progress_callback=progress)
-                                total += 1
-                                state.update(phase="crawling", uploaded=total, message=f"Uploaded {total} video(s)")
-                                caption = (f"<b>✅ Upload complete ({total})</b>\n\n<b>File:</b> <code>{html.escape(result.name)}</code>\n"
-                                           f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}")
-                                if thumbnail:
-                                    try:
-                                        await context.bot.send_photo(chat_id=update.effective_chat.id, photo=BytesIO(thumbnail), caption=caption[:1024], parse_mode="HTML")
-                                    except Exception:
-                                        log.exception("Could not send collection thumbnail preview")
-                                        await update.effective_chat.send_message(caption, parse_mode="HTML", disable_web_page_preview=True)
-                                else:
-                                    await update.effective_chat.send_message(caption, parse_mode="HTML", disable_web_page_preview=True)
-                            except Exception as item_exc:
-                                log.exception("Collection item failed: %s", video_url)
-                                state["failed"] = state.get("failed", 0) + 1
-                                state["last_error"] = str(item_exc)[:180]
-                    job["state"].update(phase="finished", message=f"Collection complete • {total} uploaded • {job['state'].get('failed', 0)} failed")
+                job["state"].update(phase="extracting", message="Extracting metadata…")
+                await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
+                result, thumbnail = await pipeline.process_with_thumbnail(url, progress_callback=progress)
+                job["state"].update(phase="finished", message="Upload complete")
+                caption = (f"<b>✅ Upload complete</b>\n\n<b>File:</b> <code>{html.escape(result.name)}</code>\n"
+                           f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}")
+                if thumbnail:
+                    try:
+                        await context.bot.send_photo(chat_id=update.effective_chat.id, photo=BytesIO(thumbnail),
+                                                     caption=caption[:1024], parse_mode="HTML")
+                    except Exception:
+                        log.exception("Could not send Telegram thumbnail preview")
+                        await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
+                                                       parse_mode="HTML", disable_web_page_preview=True)
                 else:
-                    job["state"].update(phase="extracting", message="Extracting metadata…")
-                    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
-                    result, thumbnail = await pipeline.process_with_thumbnail(url, progress_callback=progress)
-                    job["state"].update(phase="finished", message="Upload complete")
-                    caption = (f"<b>✅ Upload complete</b>\n\n<b>File:</b> <code>{html.escape(result.name)}</code>\n"
-                               f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}")
-                    if thumbnail:
-                        try:
-                            await context.bot.send_photo(chat_id=update.effective_chat.id, photo=BytesIO(thumbnail), caption=caption[:1024], parse_mode="HTML")
-                        except Exception:
-                            log.exception("Could not send Telegram thumbnail preview")
-                            await update.effective_chat.send_message(caption, parse_mode="HTML", disable_web_page_preview=True)
-                    else:
-                        await update.effective_chat.send_message(caption, parse_mode="HTML", disable_web_page_preview=True)
+                    await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
+                                                   parse_mode="HTML", disable_web_page_preview=True)
             except Exception as exc:
                 log.exception("Media job failed for user %s", user_id)
                 message = str(exc).replace(os.environ.get("FILENEXT_API_KEY", "___never_match___"), "[redacted]")
@@ -281,6 +452,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CallbackQueryHandler(refresh_status, pattern="^job_refresh$"))
+    app.add_handler(CallbackQueryHandler(collection_choice, pattern="^collection_(all|custom):"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
     log.info("FileNext bot starting; upload workers=%s delete_after_upload=%s", pipeline.uploader.workers, pipeline.delete_after_upload)
     app.run_polling(drop_pending_updates=True)
