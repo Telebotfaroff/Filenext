@@ -203,7 +203,7 @@ async def _collect_system_stats() -> dict:
 
     stats = await asyncio.to_thread(collect)
     guard = ram_guard.snapshot()
-    stats.update(ram_limit_mb=guard["limit_mb"], ram_limit_percent=guard["limit_percent"], ram_paused=guard["paused"])
+    stats.update(ram_limit_mb=guard["limit_mb"], ram_limit_percent=guard["limit_percent"], ram_paused=guard["paused"], ram_source=guard["source"])
     return stats
 
 
@@ -224,8 +224,9 @@ def _render_system_stats(stats: dict) -> str:
         "",
         "<b>🛡️ RAM PROTECTION</b>",
         f"├ 🎚️ Configured limit: <b>{stats.get('ram_limit_mb', 0) or 'Disabled'}{' MB' if stats.get('ram_limit_mb', 0) else ''}</b>",
-        f"├ 📍 Usage against limit: <b>{stats.get('ram_limit_percent', 0):.1f}%</b>",
-        f"└ 🚦 Status: <b>{'PAUSED — waiting for RAM to fall' if stats.get('ram_paused') else 'ACTIVE'}</b>",
+        f"├ 📍 Measurement: <b>{html.escape(str(stats.get('ram_source', 'unknown')))}</b>",
+        f"├ 📈 Usage against limit: <b>{stats.get('ram_limit_percent', 0):.1f}%</b>",
+        f"└ 🚦 Status: <b>{'DISABLED' if not stats.get('ram_limit_mb') else ('PAUSED — waiting for RAM to fall' if stats.get('ram_paused') else 'ACTIVE')}</b>",
         "",
         "<code>━━━━━━━━━━━━━━━━━━━━</code>",
         "<i>🔄 Tap refresh for the latest snapshot.</i>",
