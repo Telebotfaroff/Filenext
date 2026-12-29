@@ -87,12 +87,13 @@ def main():
     key = os.environ.get("FILENEXT_API_KEY", "")
     if not token or not key:
         raise SystemExit("Set TELEGRAM_BOT_TOKEN and FILENEXT_API_KEY environment variables.")
-    pipeline = MediaPipeline(key, workers=int(os.environ.get("UPLOAD_WORKERS", "4")))
+    delete_after_upload = os.environ.get("DELETE_AFTER_UPLOAD", "true").strip().lower() in {"1", "true", "yes", "on"}
+    pipeline = MediaPipeline(key, workers=int(os.environ.get("UPLOAD_WORKERS", "4")), delete_after_upload=delete_after_upload)
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
-    log.info("FileNext bot starting; upload workers=%s", pipeline.uploader.workers)
+    log.info("FileNext bot starting; upload workers=%s delete_after_upload=%s", pipeline.uploader.workers, pipeline.delete_after_upload)
     app.run_polling(drop_pending_updates=True)
 
 
