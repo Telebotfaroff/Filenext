@@ -10,7 +10,7 @@ A Python downloader pipeline with independent website adapters and FileNext chun
 - Streaming downloads to temporary disk in 1 MiB blocks.
 - FileNext chunked uploads with **4 parallel workers**, using the server-provided part size (benchmark baseline: 10 MiB).
 - Per-user one-job-at-a-time protection.
-- Temporary video files are removed after upload.
+- Optional automatic cleanup of local videos after successful FileNext uploads (`DELETE_AFTER_UPLOAD=true` by default). Set it to `false` to retain successful local copies in `storage/tmp`.
 
 ## Run
 
@@ -48,6 +48,7 @@ The generic direct-file adapter is deliberately last so site-specific adapters g
 | `TELEGRAM_BOT_TOKEN` | required | Telegram control bot |
 | `FILENEXT_API_KEY` | required | FileNext API authentication |
 | `UPLOAD_WORKERS` | 4 | Parallel FileNext parts (maximum 4) |
+| `DELETE_AFTER_UPLOAD` | true | Delete local video after FileNext confirms success; `false` keeps it on disk |
 | `LOG_LEVEL` | INFO | Logging level |
 
 The downloader streams to disk and does not hold the complete video in RAM. Four uploader workers each hold one part in memory; with 10 MiB parts this is approximately 40 MiB of part payload plus HTTP/runtime overhead. Only one job per user is allowed by the initial bot implementation.
