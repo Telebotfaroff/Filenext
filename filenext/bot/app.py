@@ -177,6 +177,86 @@ async def _auto_refresh(context: ContextTypes.DEFAULT_TYPE, job: dict):
             await _edit_status(context, job)
 
 
+async def _collect_system_stats() -> dict:
+    """Collect host and bot-process CPU/RAM usage without blocking Telegram polling."""
+    def collect():
+        import psutil
+
+        process = psutil.Process(os.getpid())
+        cpu_percent = psutil.cpu_percent(interval=0.25)
+        process_cpu = process.cpu_percent(interval=0.25)
+        memory = psutil.virtual_memory()
+        process_memory = process.memory_info().rss
+        return {
+            "cpu": cpu_percent,
+            "process_cpu": process_cpu,
+            "ram_used": memory.used,
+            "ram_total": memory.total,
+            "ram_percent": memory.percent,
+            "process_ram": process_memory,
+            "process_ram_percent": process.memory_percent(),
+            "cores": psutil.cpu_count(logical=True) or 1,
+        }
+
+    return await asyncio.to_thread(collect)
+
+
+def _render_system_stats(stats: dict) -> str:
+    return "\\n".join([
+        "<b>🖥️ FILENEXT • SYSTEM MONITOR</b>",
+        "<code>━━━━━━━━━━━━━━━━━━━━</code>",
+        "<b>⚙️ CPU USAGE</b>",
+        f"├ 🧠 Server CPU: <b>{stats['cpu']:.1f}%</b>",
+        f"├ 🤖 Bot process: <b>{stats['process_cpu']:.1f}%</b>",
+        f"└ 🔢 Logical cores: <b>{stats['cores']}</b>",
+        "",
+        "<b>🧮 RAM USAGE</b>",
+        f"├ 📊 Server RAM: <b>{_fmt_size(stats['ram_used'])} / {_fmt_size(stats['ram_total'])}</b>",
+        f"├ 📈 Server usage: <b>{stats['ram_percent']:.1f}%</b>",
+        f"├ 🤖 Bot RAM: <b>{_fmt_size(stats['process_ram'])}</b>",
+        f"└ 📦 Bot RAM share: <b>{stats['process_ram_percent']:.1f}%</b>",
+        "",
+        "<code>━━━━━━━━━━━━━━━━━━━━</code>",
+        "<i>🔄 Tap refresh for the latest snapshot.</i>",
+    ])
+
+
+def _system_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Refresh system stats", callback_data="system_refresh")]
+    ])
+
+
+async def system_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        stats = await _collect_system_stats()
+        await update.message.reply_text(
+            _render_system_stats(stats), parse_mode="HTML", reply_markup=_system_keyboard()
+        )
+    except Exception as exc:
+        log.exception("Could not collect system usage")
+        await update.message.reply_text(
+            f"⚠️ Could not read system metrics: {html.escape(str(exc)[:200])}"
+        )
+
+
+async def refresh_system_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    await _answer_callback_safely(query, "Refreshing CPU and RAM…")
+    try:
+        stats = await _collect_system_stats()
+        await query.edit_message_text(
+            _render_system_stats(stats), parse_mode="HTML", reply_markup=_system_keyboard()
+        )
+    except BadRequest as exc:
+        if "Message is not modified" not in str(exc):
+            log.warning("Could not update system monitor message: %s", exc)
+    except Exception:
+        log.exception("Could not refresh system usage")
+
+
 async def _answer_callback_safely(query, text: str, *, show_alert: bool = False):
     """Acknowledge a Telegram callback without allowing expired queries to crash the handler."""
     try:
@@ -576,6 +656,7 @@ async def post_init(application: Application):
     await application.bot.set_my_commands([
         BotCommand("start", "Start the bot"),
         BotCommand("help", "Show help and available features"),
+        BotCommand("system", "Show CPU and RAM usage"),
         BotCommand("cancel", "Cancel your active download or upload"),
         BotCommand("cancelall", "Cancel all active processes"),
     ])
@@ -606,6 +687,8 @@ def main():
            .post_init(post_init).build())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler(["system", "stats"], system_command))
+    app.add_handler(CallbackQueryHandler(refresh_system_stats, pattern="^system_refresh$"))
     app.add_handler(CallbackQueryHandler(refresh_status, pattern="^job_refresh$"))
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern="^job_cancel($|_all$|_user$)"))
     app.add_handler(CommandHandler("cancel", cancel_command))
