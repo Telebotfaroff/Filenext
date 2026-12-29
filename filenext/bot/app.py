@@ -266,13 +266,16 @@ async def _send_collection_status(context, chat_id: int, urls: list[str], page_c
 
 
 async def _run_collection_download(context, *, chat_id: int, user_id: int, urls: list[str]):
+    current_task = asyncio.current_task()
+    active_processes.setdefault(user_id, set()).add(current_task)
+    current_task.add_done_callback(lambda task: active_processes.get(user_id, set()).discard(task))
     lock = user_locks.setdefault(user_id, asyncio.Lock())
     if lock.locked():
         await context.bot.send_message(chat_id=chat_id, text="You already have a job running. Please wait for it to finish.")
         return
     job = {
         "chat_id": chat_id, "message_id": 0, "owner_id": user_id,
-        "collection": True, "finished": False, "last_edit": 0.0,
+        "collection": True, "finished": False, "last_edit": 0.0, "task": current_task,
         "state": {"phase": "queued", "message": "Waiting for the downloader…",
                   "pages": 0, "discovered": len(urls), "uploaded": 0, "failed": 0},
     }
@@ -318,6 +321,9 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                     phase="finished",
                     message=f"Collection complete • {job['state'].get('uploaded', 0)} uploaded • {job['state'].get('failed', 0)} failed",
                 )
+            except asyncio.CancelledError:
+                job["state"].update(phase="cancelled", message="Process cancelled by user")
+                raise
             except Exception as exc:
                 log.exception("Collection download failed")
                 job["state"].update(phase="failed", message="Collection download failed", last_error=str(exc)[:300])
@@ -373,6 +379,9 @@ async def collection_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text:
         return
+    current_task = asyncio.current_task()
+    active_processes.setdefault(update.effective_user.id, set()).add(current_task)
+    current_task.add_done_callback(lambda task: active_processes.get(update.effective_user.id, set()).discard(task))
     user_id = update.effective_user.id
     text = update.message.text.strip()
 
@@ -406,7 +415,13 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if VePornExtractor.is_collection_url(url):
         async with lock:
-            scan = await update.message.reply_text("🕷 Scanning collection pages…\n\nNo downloads will start until you choose an option.")
+            scan = await update.message.reply_text(
+                "🕷 Scanning collection pages…\n\nNo downloads will start until you choose an option.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🛑 Cancel scan", callback_data="job_cancel_user")],
+                    [InlineKeyboardButton("🛑 Cancel ALL processes", callback_data="job_cancel_all")],
+                ]),
+            )
             urls, page_count = [], 0
             last_edit = 0.0
             try:
@@ -441,13 +456,16 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "chat_id": update.effective_chat.id, "urls": urls,
                     "page_count": page_count, "created_at": time.monotonic(),
                 }
+            except asyncio.CancelledError:
+                await scan.edit_text("🛑 Collection scan cancelled.")
+                raise
             except Exception as exc:
                 log.exception("Collection scan failed")
                 await scan.edit_text(f"Collection scan failed: {html.escape(str(exc)[:300])}")
         return
 
     job = {"chat_id": update.effective_chat.id, "message_id": 0, "owner_id": user_id,
-           "collection": False, "finished": False, "last_edit": 0.0,
+           "collection": False, "finished": False, "last_edit": 0.0, "task": current_task,
            "state": {"phase": "queued", "message": "Waiting for the downloader…"}}
     status = await update.message.reply_text(_render(job), parse_mode="HTML", reply_markup=_keyboard())
     job["message_id"] = status.message_id
@@ -481,6 +499,9 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
                                                    parse_mode="HTML", disable_web_page_preview=True)
+            except asyncio.CancelledError:
+                job["state"].update(phase="cancelled", message="Process cancelled by user")
+                raise
             except Exception as exc:
                 log.exception("Media job failed for user %s", user_id)
                 message = str(exc).replace(os.environ.get("FILENEXT_API_KEY", "___never_match___"), "[redacted]")
@@ -507,6 +528,9 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CallbackQueryHandler(refresh_status, pattern="^job_refresh$"))
+    app.add_handler(CallbackQueryHandler(cancel_callback, pattern="^job_cancel($|_all$|_user$)"))
+    app.add_handler(CommandHandler("cancel", cancel_command))
+    app.add_handler(CommandHandler("cancelall", cancel_all_command))
     app.add_handler(CallbackQueryHandler(collection_choice, pattern="^collection_(all|custom):"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
     log.info("FileNext bot starting; upload workers=%s delete_after_upload=%s", pipeline.uploader.workers, pipeline.delete_after_upload)
