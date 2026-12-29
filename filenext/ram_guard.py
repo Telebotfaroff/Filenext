@@ -53,7 +53,7 @@ class RamGuard:
             raise ValueError("RAM limit must be between 0 and 1048576 MB.")
         self.limit_mb = limit_mb
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-        self.settings_path.write_text(json.dumps({"limit_mb": limit_mb}) + "\\n")
+        self.settings_path.write_text(json.dumps({"limit_mb": limit_mb}) + "\n")
 
     async def start(self):
         if self._task is None or self._task.done():
