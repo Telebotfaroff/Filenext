@@ -1,0 +1,91 @@
+name: FileNext upload benchmark
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/filenext-upload-test.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upload-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create synthetic test file
+        run: |
+          python - <<'PY'
+          import os
+          size = 5 * 1024 * 1024
+          with open("filenext-upload-test.bin", "wb") as f:
+              remaining = size
+              while remaining:
+                  chunk = os.urandom(min(1024 * 1024, remaining))
+                  f.write(chunk)
+                  remaining -= len(chunk)
+          print(f"Created synthetic test file: {size} bytes")
+          PY
+
+      - name: Upload to FileNext and measure speed
+        env:
+          FILENEXT_API_KEY: ${{ secrets.FILENEXT_API_KEY }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import requests
+
+          key = os.environ.get("FILENEXT_API_KEY", "")
+          if not key:
+              print("ERROR: FILENEXT_API_KEY secret is missing.")
+              sys.exit(1)
+
+          path = "filenext-upload-test.bin"
+          size = os.path.getsize(path)
+          endpoint = "https://videonext.in/api/v1/upload"
+          headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+
+          started = time.perf_counter()
+          try:
+              with open(path, "rb") as stream:
+                  response = requests.post(
+                      endpoint,
+                      headers=headers,
+                      files={"file": ("filenext-upload-test.bin", stream, "application/octet-stream")},
+                      timeout=(20, 180),
+                  )
+              elapsed = time.perf_counter() - started
+          except requests.RequestException as exc:
+              print(f"Upload request failed: {type(exc).__name__}: {exc}")
+              sys.exit(1)
+
+          print(f"HTTP status: {response.status_code}")
+          print(f"Test file size: {size} bytes ({size / 1024 / 1024:.2f} MiB)")
+          print(f"Elapsed: {elapsed:.2f} seconds")
+          if elapsed > 0:
+              print(f"Average upload rate: {size / elapsed / 1024 / 1024:.2f} MiB/s")
+
+          try:
+              data = response.json()
+          except ValueError:
+              data = {"raw_response": response.text[:2000]}
+
+          if isinstance(data, dict):
+              # Print response fields but never print request headers or credentials.
+              safe = {}
+              for name in ("success", "status", "message", "error", "id", "upload_id",
+                           "file_id", "name", "size", "share_url", "url", "download_url",
+                           "data"):
+                  if name in data:
+                      safe[name] = data[name]
+              print("FileNext response:")
+              print(json.dumps(safe or data, indent=2)[:6000])
+
+          if not response.ok:
+              sys.exit(1)
+          PY
