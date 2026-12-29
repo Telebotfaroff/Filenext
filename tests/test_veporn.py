@@ -1,0 +1,92 @@
+import unittest
+
+import httpx
+
+from filenext.extractors.veporn import (
+    VePornExtractionError,
+    VePornExtractor,
+)
+
+
+PAGE_URL = "https://veporn.com/intense-movie-night-129180"
+MEDIA_URL = "https://cdn.veporn.com/videos/hqporner/intense-movie-night-129180.mp4"
+HTML = """
+<html><head>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "VideoObject",
+  "name": "intense movie night",
+  "duration": "PT22M1S",
+  "thumbnailUrl": "/uploads/thumbnails/sample.jpg",
+  "contentUrl": "https://cdn.veporn.com/videos/hqporner/intense-movie-night-129180.mp4"
+}
+</script></head><body></body></html>
+"""
+
+
+class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_extracts_jsonld_and_validates_with_range(self):
+        seen = []
+
+        async def handler(request):
+            seen.append((request.method, request.url.host, request.headers))
+            if request.url.host == "veporn.com":
+                return httpx.Response(200, text=HTML, request=request)
+            return httpx.Response(
+                206,
+                headers={
+                    "content-type": "video/mp4",
+                    "content-range": "bytes 0-0/292838341",
+                },
+                content=b"x",
+                request=request,
+            )
+
+        extractor = VePornExtractor(transport=httpx.MockTransport(handler))
+        result = await extractor.extract(PAGE_URL)
+
+        self.assertEqual(result.title, "intense movie night")
+        self.assertEqual(result.download_url, MEDIA_URL)
+        self.assertEqual(result.duration, "PT22M1S")
+        self.assertEqual(
+            result.thumbnail_url,
+            "https://veporn.com/uploads/thumbnails/sample.jpg",
+        )
+        self.assertFalse(result.is_direct)
+        self.assertEqual(seen[1][2]["range"], "bytes=0-0")
+        self.assertEqual(seen[1][2]["referer"], PAGE_URL)
+
+    async def test_direct_mp4_bypasses_network(self):
+        async def fail_if_called(request):
+            raise AssertionError("direct MP4 must not trigger a page request")
+
+        extractor = VePornExtractor(transport=httpx.MockTransport(fail_if_called))
+        result = await extractor.extract(MEDIA_URL)
+
+        self.assertTrue(result.is_direct)
+        self.assertEqual(result.download_url, MEDIA_URL)
+
+    async def test_rejects_other_hosts(self):
+        extractor = VePornExtractor()
+        with self.assertRaises(VePornExtractionError):
+            await extractor.extract("https://example.com/video.mp4")
+
+    async def test_supports_graph_wrapped_video_object(self):
+        html = """
+        <script type="application/ld+json">
+        {"@graph":[{"@type":"VideoObject","name":"Graph video",
+        "contentUrl":"https://cdn.veporn.com/video.mp4"}]}
+        </script>
+        """
+        async def handler(request):
+            return httpx.Response(200, text=html, request=request)
+
+        extractor = VePornExtractor(transport=httpx.MockTransport(handler))
+        result = await extractor.extract(PAGE_URL, validate_media=False)
+        self.assertEqual(result.title, "Graph video")
+        self.assertEqual(result.download_url, "https://cdn.veporn.com/video.mp4")
+
+
+if __name__ == "__main__":
+    unittest.main()
