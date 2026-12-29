@@ -56,42 +56,87 @@ def _render(job: dict) -> str:
     state = job["state"]
     phase = state.get("phase", "queued")
     filename = html.escape(str(state.get("filename", "Waiting for extraction…"))[:100])
-    lines = ["<b>⚡ FILENEXT • TRANSFER CENTER</b>", "<code>━━━━━━━━━━━━━━━━━━━━</code>"]
+
+    phase_labels = {
+        "queued": "🕓 QUEUED",
+        "extracting": "🔎 PREPARING",
+        "crawling": "🕷 SCANNING",
+        "download": "⬇️ DOWNLOADING",
+        "download_done": "📦 DOWNLOAD READY",
+        "upload": "☁️ UPLOADING TO FILENEXT",
+        "finished": "🎉 COMPLETED",
+        "failed": "⚠️ FAILED",
+        "cancelled": "🛑 CANCELLED",
+    }
+    phase_label = phase_labels.get(
+        phase, f"⚙️ {html.escape(str(state.get('message', 'PROCESSING')).upper())}"
+    )
+    lines = [
+        "<b>⚡️ FILENEXT  •  TRANSFER HUB</b>",
+        "<code>━━━━━━━━━━━━━━━━━━━━</code>",
+        f"<b>{phase_label}</b>",
+    ]
+
     if job.get("collection"):
-        lines += ["<b>🕷 Collection crawler</b>",
-                  f"├ Page scanned: <b>{state.get('pages', 0)}</b>",
-                  f"├ Posts discovered: <b>{state.get('discovered', 0)}</b>",
-                  f"├ Uploaded: <b>{state.get('uploaded', 0)}</b>",
-                  f"└ Failed: <b>{state.get('failed', 0)}</b>", ""]
-    lines += [f"<b>📁 File:</b> <code>{filename}</code>"]
+        lines += [
+            "",
+            "<b>🕷 COLLECTION OVERVIEW</b>",
+            f"├ 📄 Pages scanned: <b>{state.get('pages', 0)}</b>",
+            f"├ 🎬 Posts discovered: <b>{state.get('discovered', 0)}</b>",
+            f"├ ✅ Uploaded: <b>{state.get('uploaded', 0)}</b>",
+            f"└ ❌ Failed: <b>{state.get('failed', 0)}</b>",
+        ]
+
+    lines += ["", "<b>🎞 CURRENT FILE</b>", f"└ <code>{filename}</code>"]
+
     if phase in {"download", "download_done"}:
         done, total = int(state.get("bytes_done", 0)), int(state.get("bytes_total", 0))
-        pct = (done / total * 100) if total else 0
-        lines += ["", "<b>⬇️ DOWNLOAD</b>", f"<code>{_bar(done, total)}</code> <b>{pct:.1f}%</b>",
-                  f"├ Size: <b>{_fmt_size(done)} / {_fmt_size(total) if total else 'unknown'}</b>",
-                  f"├ Speed: <b>{_fmt_size(state.get('speed'))}/s</b>",
-                  f"└ ETA: <b>{_fmt_time(state.get('eta'))}</b>"]
+        pct = min(100.0, done / total * 100) if total else 0.0
+        lines += [
+            "",
+            "<b>⬇️ DOWNLOAD PROGRESS</b>",
+            f"<code>{_bar(done, total, 10)}</code>  <b>{pct:.1f}%</b>",
+            f"├ 📥 Received: <b>{_fmt_size(done)} / {_fmt_size(total) if total else 'Unknown'}</b>",
+            f"├ 🚀 Speed: <b>{_fmt_size(state.get('speed'))}/s</b>",
+            f"└ ⏱️ Time left: <b>{_fmt_time(state.get('eta'))}</b>",
+        ]
     elif phase == "upload":
         done, total = int(state.get("bytes_done", 0)), int(state.get("bytes_total", 0))
-        pct = (done / total * 100) if total else 0
-        lines += ["", "<b>⬆️ FILENEXT UPLOAD</b>", f"<code>{_bar(done, total)}</code> <b>{pct:.1f}%</b>",
-                  f"├ Transferred: <b>{_fmt_size(done)} / {_fmt_size(total)}</b>",
-                  f"├ Speed: <b>{_fmt_size(state.get('speed'))}/s</b>",
-                  f"├ ETA: <b>{_fmt_time(state.get('eta'))}</b>",
-                  f"└ Parts: <b>{state.get('parts_done', 0)}/{state.get('parts_total', 0)}</b> • Workers: <b>{state.get('workers', 4)}</b>"]
+        pct = min(100.0, done / total * 100) if total else 0.0
+        lines += [
+            "",
+            "<b>☁️ FILENEXT UPLOAD</b>",
+            f"<code>{_bar(done, total, 10)}</code>  <b>{pct:.1f}%</b>",
+            f"├ 📤 Sent: <b>{_fmt_size(done)} / {_fmt_size(total)}</b>",
+            f"├ 🚀 Speed: <b>{_fmt_size(state.get('speed'))}/s</b>",
+            f"├ ⏱️ Time left: <b>{_fmt_time(state.get('eta'))}</b>",
+            f"└ 🧩 Parts: <b>{state.get('parts_done', 0)}/{state.get('parts_total', 0)}</b>  •  👷 Workers: <b>{state.get('workers', 4)}</b>",
+        ]
     elif phase == "crawling":
-        lines += ["", "<b>🕷 CRAWLING</b>", f"Scanning page <b>{state.get('pages', 0)}</b> • <b>{state.get('discovered', 0)}</b> posts discovered", "First-page posts are queued before later pages finish scanning."]
-    else:
-        lines += ["", f"<b>⏳ {html.escape(str(state.get('message', 'Preparing job…')))}</b>"]
+        lines += [
+            "",
+            "<b>🌐 COLLECTION SCAN</b>",
+            f"├ 📄 Page: <b>{state.get('pages', 0)}</b>",
+            f"└ 🎬 Videos found: <b>{state.get('discovered', 0)}</b>",
+            "<i>✨ New posts are added as pages are scanned.</i>",
+        ]
+    elif phase not in {"finished", "failed", "cancelled"}:
+        lines += ["", f"<i>💬 {html.escape(str(state.get('message', 'Getting everything ready…')))}</i>"]
+
     if state.get("last_error"):
-        lines += ["", f"<b>⚠️ Last error:</b> {html.escape(str(state['last_error'])[:180])}"]
+        lines += ["", f"<b>🚨 Last error:</b> {html.escape(str(state['last_error'])[:180])}"]
+
     lines += ["", "<code>━━━━━━━━━━━━━━━━━━━━</code>"]
     if job.get("finished") or phase in {"finished", "failed", "cancelled"}:
-        lines.append("<i>Transfer session closed.</i>")
+        footer = {
+            "finished": "🎉 <i>All done! Transfer session closed.</i>",
+            "failed": "⚠️ <i>Transfer stopped. Check the error above.</i>",
+            "cancelled": "🛑 <i>Process cancelled.</i>",
+        }.get(phase, "🔒 <i>Transfer session closed.</i>")
+        lines.append(footer)
     else:
-        lines.append(f"<i>Auto-refresh: {AUTO_REFRESH_SECONDS}s • Telegram-safe updates</i>")
+        lines.append(f"🔄 <i>Live updates every {AUTO_REFRESH_SECONDS}s</i>  •  🛡 <i>Telegram-safe</i>")
     return "\n".join(lines)[:3900]
-
 
 def _keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
