@@ -90,7 +90,7 @@ class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_page_size_is_bounded(self):
         async def handler(request):
-            return httpx.Response(200, text=HTML, request=request)
+            return httpx.Response(200, text=HTML, headers={"content-type": "text/html; charset=utf-8"}, request=request)
 
         extractor = VePornExtractor(
             max_page_bytes=32,
