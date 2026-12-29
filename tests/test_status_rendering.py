@@ -16,7 +16,7 @@ class StatusRenderingTests(unittest.TestCase):
             },
         }
         rendered = _render(job)
-        for expected in ("COLLECTION OVERVIEW", "Page scanned", "12", "sample.mp4",
+        for expected in ("COLLECTION OVERVIEW", "Pages scanned", "12", "sample.mp4",
                          "FILENEXT UPLOAD", "Speed", "Time left", "Parts", "Workers",
                          "⚡️", "☁️", "🚀"):
             self.assertIn(expected, rendered)
