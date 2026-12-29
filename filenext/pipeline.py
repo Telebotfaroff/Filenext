@@ -1,26 +1,74 @@
 """Orchestrates extraction, streaming download, and FileNext delivery."""
 from __future__ import annotations
+
 import re
 import uuid
 from pathlib import Path
+
+import httpx
+
 from filenext.extractors import build_registry
 from filenext.uploaders import FileNextUploader, UploadResult
 from filenext.downloader import download_to_file
 
-def safe_filename(title:str)->str:
-    cleaned=re.sub(r"[\\/:*?\"<>|\x00-\x1f]+"," ",title).strip(" .")
-    cleaned=re.sub(r"\s+"," ",cleaned)[:150] or "video"
-    if not Path(cleaned).suffix: cleaned += ".mp4"
+THUMBNAIL_MAX_BYTES = 8 * 1024 * 1024
+
+
+def safe_filename(title: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", title).strip(" .")
+    cleaned = re.sub(r"\s+", " ", cleaned)[:150] or "video"
+    if not Path(cleaned).suffix:
+        cleaned += ".mp4"
     return cleaned
 
+
 class MediaPipeline:
-    def __init__(self,api_key:str,*,temp_dir:str="storage/tmp",workers:int=4):
-        self.registry=build_registry(); self.uploader=FileNextUploader(api_key,workers=workers); self.temp_dir=Path(temp_dir)
-    async def process(self,url:str)->UploadResult:
-        media=await self.registry.extract(url)
-        self.temp_dir.mkdir(parents=True,exist_ok=True)
-        filename=safe_filename(media.title); path=self.temp_dir/f"{uuid.uuid4().hex}_{filename}"
+    def __init__(self, api_key: str, *, temp_dir: str = "storage/tmp", workers: int = 4):
+        self.registry = build_registry()
+        self.uploader = FileNextUploader(api_key, workers=workers)
+        self.temp_dir = Path(temp_dir)
+
+    async def _fetch_thumbnail(self, url: str | None) -> bytes | None:
+        if not url:
+            return None
         try:
-            await download_to_file(media,path)
-            return await self.uploader.upload(path,name=filename)
-        finally: path.unlink(missing_ok=True)
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=httpx.Timeout(12, connect=5),
+                headers={"User-Agent": "Mozilla/5.0 FileNextBot/1.0"},
+            ) as client:
+                async with client.stream("GET", url) as response:
+                    response.raise_for_status()
+                    content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+                    if not content_type.startswith("image/"):
+                        return None
+                    data = bytearray()
+                    async for block in response.aiter_bytes():
+                        if len(data) + len(block) > THUMBNAIL_MAX_BYTES:
+                            return None
+                        data.extend(block)
+                    return bytes(data) if data else None
+        except (httpx.HTTPError, ValueError):
+            return None
+
+    async def _process(self, url: str, *, with_thumbnail: bool):
+        media = await self.registry.extract(url)
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        filename = safe_filename(media.title)
+        path = self.temp_dir / f"{uuid.uuid4().hex}_{filename}"
+        try:
+            await download_to_file(media, path)
+            result = await self.uploader.upload(path, name=filename)
+        finally:
+            path.unlink(missing_ok=True)
+
+        thumbnail = await self._fetch_thumbnail(media.thumbnail_url) if with_thumbnail else None
+        return result, thumbnail
+
+    async def process(self, url: str) -> UploadResult:
+        result, _ = await self._process(url, with_thumbnail=False)
+        return result
+
+    async def process_with_thumbnail(self, url: str) -> tuple[UploadResult, bytes | None]:
+        """Process media and return an optional bounded image for Telegram preview."""
+        return await self._process(url, with_thumbnail=True)
