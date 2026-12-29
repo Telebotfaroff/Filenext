@@ -8,7 +8,7 @@ import os
 import time
 from io import BytesIO
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
@@ -516,6 +516,17 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await asyncio.gather(refresh_task, return_exceptions=True)
 
 
+async def post_init(application: Application):
+    """Publish commands in Telegram's native bot command menu."""
+    await application.bot.set_my_commands([
+        BotCommand("start", "Start the bot"),
+        BotCommand("help", "Show help and available features"),
+        BotCommand("cancel", "Cancel your active download or upload"),
+        BotCommand("cancelall", "Cancel all active processes"),
+    ])
+    log.info("Telegram command menu registered")
+
+
 def main():
     global pipeline
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -524,7 +535,7 @@ def main():
         raise SystemExit("Set TELEGRAM_BOT_TOKEN and FILENEXT_API_KEY environment variables.")
     delete_after_upload = os.environ.get("DELETE_AFTER_UPLOAD", "true").strip().lower() in {"1", "true", "yes", "on"}
     pipeline = MediaPipeline(key, workers=int(os.environ.get("UPLOAD_WORKERS", "4")), delete_after_upload=delete_after_upload)
-    app = Application.builder().token(token).build()
+    app = Application.builder().token(token).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CallbackQueryHandler(refresh_status, pattern="^job_refresh$"))
