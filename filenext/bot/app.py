@@ -6,6 +6,7 @@ import html
 import logging
 import os
 import random
+import re
 import time
 from io import BytesIO
 
@@ -47,6 +48,38 @@ def _fmt_time(seconds: float | int | None) -> str:
     hours, rem = divmod(seconds, 3600)
     minutes, secs = divmod(rem, 60)
     return f"{hours}h {minutes}m {secs}s" if hours else (f"{minutes}m {secs}s" if minutes else f"{secs}s")
+
+
+def _fmt_duration(value) -> str | None:
+    """Normalize ISO-8601, numeric, or clock-style durations for captions."""
+    if value is None or value == "":
+        return None
+    seconds = None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    else:
+        raw = str(value).strip()
+        # ISO-8601 duration, e.g. PT34M4S or P1DT2H3M4S.
+        match = re.fullmatch(
+            r"P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?"
+            r"(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?",
+            raw,
+            flags=re.IGNORECASE,
+        )
+        if match and any(part is not None for part in match.groups()):
+            days, hours, minutes, secs = (float(part or 0) for part in match.groups())
+            seconds = days * 86400 + hours * 3600 + minutes * 60 + secs
+        elif re.fullmatch(r"\d+(?::\d{1,2}){1,2}", raw):
+            parts = [int(part) for part in raw.split(":")]
+            seconds = parts[-1] + parts[-2] * 60
+            if len(parts) == 3:
+                seconds += parts[0] * 3600
+        else:
+            return raw
+    total = max(0, int(round(seconds)))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
 
 
 def _bar(done: int, total: int, width: int = 12) -> str:
@@ -389,8 +422,9 @@ async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: i
         duration = (metadata or {}).get("duration")
         header = '<a href="https://t.me/lokidevx">☁️ DEVX</a> · <b>FILENEXT VIDEO</b>'
         lines = [header, "", f"🎬 <b>{html.escape(str(title))}</b>"]
-        if duration:
-            lines.append(f"⏱ {html.escape(str(duration))}")
+        formatted_duration = _fmt_duration(duration)
+        if formatted_duration:
+            lines.append(f"⏱ {html.escape(formatted_duration)}")
         lines.extend(["", f"🔗 {html.escape(result.share_url)}"])
         post = "\n".join(lines)
         if thumbnail:
