@@ -5,6 +5,7 @@ import asyncio
 import html
 import logging
 import os
+import random
 import time
 from io import BytesIO
 
@@ -385,7 +386,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Commands:\n/start — introduction\n/help — help\n/system — CPU & RAM usage\n/stats — system stats\n/setram MB — set RAM safety limit (0 disables)\n"
-        "/cancel — cancel your job\n/cancelall — cancel all jobs\n\n"
+        "/cancel — cancel your job\n/cancelall — cancel all jobs\n/adl — random upload loop\n/stopadl — stop random upload loop\n\n"
         "Send a video URL, direct video URL, VePorn category, or pornstar page to start a job. "
         "The live status shows crawl, download, and FileNext upload progress."
     )
@@ -690,6 +691,127 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await asyncio.gather(refresh_task, return_exceptions=True)
 
 
+
+
+async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Start a continuous one-at-a-time random upload loop from VePorn /videos."""
+    user_id = update.effective_user.id
+    tasks = context.application.bot_data.setdefault("adl_tasks", {})
+    existing = tasks.get(user_id)
+    if existing and not existing.done():
+        await update.message.reply_text("🎲 ADL is already running. Use /stopadl to stop it.")
+        return
+    lock = user_locks.setdefault(user_id, asyncio.Lock())
+    if lock.locked():
+        await update.message.reply_text("You already have another job running. Finish or cancel it before starting ADL.")
+        return
+    status = await update.message.reply_text(
+        "🎲 <b>ADL STARTED</b>\n\n"
+        "Source: <a href=\"https://veporn.com/videos\">VePorn /videos</a>\n"
+        "Mode: random, one video at a time\n"
+        "Pagination: disabled (single feed page)\n"
+        "Use /stopadl to stop.",
+        parse_mode="HTML", disable_web_page_preview=True,
+    )
+    async def worker():
+        seen: set[str] = set()
+        uploaded = skipped = failed = 0
+        try:
+            async with lock:
+                while True:
+                    await ram_guard.wait_until_allowed()
+                    extractor = pipeline.registry.resolve("https://veporn.com/videos")
+                    candidates = await extractor.list_video_urls("https://veporn.com/videos")
+                    fresh = [url for url in candidates if url not in seen]
+                    if not fresh:
+                        await status.edit_text(
+                            "🎲 <b>ADL WAITING</b>\n\n"
+                            f"✅ Uploaded: <b>{uploaded}</b>\n"
+                            f"♻️ Seen/skipped: <b>{skipped}</b>\n"
+                            f"❌ Failed: <b>{failed}</b>\n\n"
+                            "No new videos on the current /videos feed. Checking again in 60 seconds.\n"
+                            "Use /stopadl to stop.",
+                            parse_mode="HTML",
+                        )
+                        await asyncio.sleep(60)
+                        continue
+                    video_url = random.choice(fresh)
+                    seen.add(video_url)
+                    try:
+                        result, thumbnail = await pipeline.process_with_thumbnail(video_url)
+                        if result.duplicate:
+                            skipped += 1
+                            outcome = "♻️ Duplicate found — existing FileNext link reused"
+                        else:
+                            uploaded += 1
+                            outcome = "✅ Uploaded to FileNext"
+                        caption = (
+                            f"<b>{outcome}</b>\n\n"
+                            f"<b>File:</b> <code>{html.escape(result.name)}</code>\n"
+                            f"<b>Size:</b> {_fmt_size(result.size)}\n"
+                            f"<b>FileNext:</b> {result.share_url}\n\n"
+                            f"🎲 ADL totals: {uploaded} uploaded • {skipped} duplicates • {failed} failed"
+                        )
+                        if thumbnail:
+                            try:
+                                await context.bot.send_photo(
+                                    chat_id=update.effective_chat.id, photo=BytesIO(thumbnail),
+                                    caption=caption[:1024], parse_mode="HTML",
+                                )
+                            except Exception:
+                                log.exception("ADL thumbnail preview failed")
+                                await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
+                                    parse_mode="HTML", disable_web_page_preview=True)
+                        else:
+                            await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
+                                parse_mode="HTML", disable_web_page_preview=True)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        failed += 1
+                        log.exception("ADL item failed: %s", video_url)
+                        await context.bot.send_message(
+                            chat_id=update.effective_chat.id,
+                            text=f"⚠️ ADL item failed: {html.escape(str(exc)[:250])}",
+                        )
+        except asyncio.CancelledError:
+            log.info("ADL stopped for user %s", user_id)
+            try:
+                await status.edit_text(
+                    "🛑 <b>ADL STOPPED</b>\n\n"
+                    f"✅ Uploaded: <b>{uploaded}</b>\n"
+                    f"♻️ Duplicates: <b>{skipped}</b>\n"
+                    f"❌ Failed: <b>{failed}</b>",
+                    parse_mode="HTML",
+                )
+            except TelegramError:
+                pass
+            raise
+        except Exception as exc:
+            log.exception("ADL loop crashed")
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=f"⚠️ ADL stopped due to an error: {html.escape(str(exc)[:250])}",
+            )
+        finally:
+            if tasks.get(user_id) is asyncio.current_task():
+                tasks.pop(user_id, None)
+            active_processes.get(user_id, set()).discard(asyncio.current_task())
+
+    task = asyncio.create_task(worker(), name=f"adl-{user_id}")
+    tasks[user_id] = task
+    active_processes.setdefault(user_id, set()).add(task)
+
+
+async def stopadl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    task = context.application.bot_data.get("adl_tasks", {}).get(update.effective_user.id)
+    if not task or task.done():
+        await update.message.reply_text("ADL is not running.")
+        return
+    task.cancel()
+    await update.message.reply_text("🛑 ADL stop requested. The current operation will be cancelled safely.")
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     """Log update failures without allowing transient Telegram network errors to kill polling."""
     error = context.error
@@ -713,6 +835,8 @@ async def post_init(application: Application):
         BotCommand("setram", "Set the RAM safety limit in MB"),
         BotCommand("cancel", "Cancel your active download or upload"),
         BotCommand("cancelall", "Cancel all active processes"),
+        BotCommand("adl", "Start random VePorn upload loop"),
+        BotCommand("stopadl", "Stop random upload loop"),
     ])
     await ram_guard.start()
     log.info("Telegram command menu registered; RAM guard started")
@@ -759,6 +883,8 @@ def main():
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern="^job_cancel($|_all$|_user$)"))
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(CommandHandler("cancelall", cancel_all_command))
+    app.add_handler(CommandHandler("adl", adl_command))
+    app.add_handler(CommandHandler("stopadl", stopadl_command))
     app.add_handler(CallbackQueryHandler(collection_choice, pattern="^collection_(all|custom):"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
     app.add_error_handler(error_handler)
