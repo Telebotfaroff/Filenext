@@ -96,7 +96,7 @@ class MediaPipeline:
             log.warning("Could not validate or prepare source thumbnail", exc_info=True)
             return None
 
-    async def _process(self, url: str, *, with_thumbnail: bool, progress_callback: Callable[[dict], Awaitable[None]] | None = None):
+    async def _process(self, url: str, *, with_thumbnail: bool, progress_callback: Callable[[dict], Awaitable[None]] | None = None, telegram_upload_callback=None):
         canonical_url = canonicalize_source_url(url)
         if self.duplicates.configured:
             known_source = await self.duplicates.find_by_source(canonical_url)
@@ -126,6 +126,15 @@ class MediaPipeline:
                 return replace(known_content.result, duplicate=True), thumbnail
 
         result = await self.uploader.upload(path, name=filename, progress_callback=progress_callback)
+        thumbnail = await self._fetch_thumbnail(media.thumbnail_url) if with_thumbnail else None
+        if telegram_upload_callback:
+            try:
+                await telegram_upload_callback(path, media, result, thumbnail)
+            except Exception:
+                # FileNext already confirmed the upload. Telegram delivery is
+                # best-effort, so the FileNext result remains successful and
+                # cleanup can proceed normally.
+                log.exception("Telegram video delivery failed: %s", path)
         if self.duplicates.configured:
             try:
                 await self.duplicates.save_uploaded(
@@ -138,7 +147,6 @@ class MediaPipeline:
         if self.delete_after_upload:
             path.unlink(missing_ok=True)
 
-        thumbnail = await self._fetch_thumbnail(media.thumbnail_url) if with_thumbnail else None
         return result, thumbnail
 
     async def iter_collection_pages(self, url: str):
@@ -149,10 +157,10 @@ class MediaPipeline:
         async for page_number, video_urls in iterator(url):
             yield page_number, video_urls
 
-    async def process(self, url: str, *, progress_callback=None) -> UploadResult:
-        result, _ = await self._process(url, with_thumbnail=False, progress_callback=progress_callback)
+    async def process(self, url: str, *, progress_callback=None, telegram_upload_callback=None) -> UploadResult:
+        result, _ = await self._process(url, with_thumbnail=False, progress_callback=progress_callback, telegram_upload_callback=telegram_upload_callback)
         return result
 
-    async def process_with_thumbnail(self, url: str, *, progress_callback=None) -> tuple[UploadResult, bytes | None]:
+    async def process_with_thumbnail(self, url: str, *, progress_callback=None, telegram_upload_callback=None) -> tuple[UploadResult, bytes | None]:
         """Process media and return an optional bounded image for Telegram preview."""
-        return await self._process(url, with_thumbnail=True, progress_callback=progress_callback)
+        return await self._process(url, with_thumbnail=True, progress_callback=progress_callback, telegram_upload_callback=telegram_upload_callback)
