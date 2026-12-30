@@ -108,3 +108,7 @@ Legacy `/telegram on` selects both; `/telegram off` selects FileNext only. All m
 ### Separate Telegram thumbnail photo
 
 Use /thumbnail on (or the Thumbnail toggle under /destination) to send a separate, high-quality photo immediately after each successful Telegram video upload. The two posts use the identical caption and Telegram video channel. The setting defaults to off, persists per user in Neon, and applies to single, collection and ADL uploads. If a source poster is unavailable, FFmpeg extracts a frame. Photo failures are logged without retrying an already delivered video. /thumbnail off restores video-only delivery; FileNext link posts are unchanged.
+
+### Interactive reply keyboard
+
+Send /start or /menu to display the persistent keyboard. Shortcuts open interactive panels for downloads, collections, ADL start/stop, live jobs, CPU/RAM, channel setup, destinations, thumbnails and cancellation. Channel setup accepts a channel ID, @username or forwarded channel post. URL transfers run in the background so menu and cancel buttons stay responsive.

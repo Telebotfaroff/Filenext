@@ -10,7 +10,7 @@ import re
 import time
 from io import BytesIO
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, BotCommand
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, RetryAfter, TelegramError, TimedOut, NetworkError
 from telegram.request import HTTPXRequest
@@ -472,7 +472,7 @@ async def _send_result_to_user(context, chat_id: int, thumbnail: bytes | None, c
     )
 
 
-async def _configure_channel(update: Update, context: ContextTypes.DEFAULT_TYPE, *, telegram: bool):
+async def _configure_channel(update: Update, context: ContextTypes.DEFAULT_TYPE, *, telegram: bool, target_override: str | None = None):
     if not pipeline or not pipeline.duplicates.configured:
         await update.message.reply_text("Persistent channel settings require DATABASE_URL.")
         return
@@ -485,8 +485,8 @@ async def _configure_channel(update: Update, context: ContextTypes.DEFAULT_TYPE,
     forwarded_chat = getattr(origin, "chat", None)
     if forwarded_chat is not None:
         chat = forwarded_chat
-    elif context.args and len(context.args) == 1:
-        target = context.args[0].strip()
+    elif target_override is not None or (context.args and len(context.args) == 1):
+        target = (target_override if target_override is not None else context.args[0]).strip()
         try:
             chat = await context.bot.get_chat(int(target) if target.lstrip("-").isdigit() else target)
         except (ValueError, TelegramError) as exc:
@@ -504,6 +504,7 @@ async def _configure_channel(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await setter(update.effective_user.id, int(chat.id), chat.title or str(chat.id), getattr(chat, "username", None))
         label = f"@{chat.username}" if getattr(chat, "username", None) else str(chat.id)
         await message.reply_text(f"✅ {kind} channel saved: <b>{html.escape(label)}</b>", parse_mode="HTML")
+        context.application.bot_data.get("pending_channel_setup", {}).pop(update.effective_user.id, None)
     except Exception as exc:
         log.exception("Could not configure upload channel")
         await message.reply_text("Could not save channel. Check bot admin permissions.\n" + f"<code>{html.escape(str(exc)[:220])}</code>", parse_mode="HTML")
@@ -533,11 +534,11 @@ async def _channels_panel(user_id: int):
         "<b>📢 UPLOAD CHANNELS</b>\n\n"
         f"☁️ FileNext links: {_channel_label(fn)}\n"
         f"📤 Telegram videos: {_channel_label(tg)}\n\n"
-        "Set FileNext: /setchannel @username\n"
-        "Set Telegram: /settgchannel @username\n"
-        "Channel IDs and forwarded-post replies are also supported."
+        "Choose a channel below to connect or change it."
     )
     markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Set FileNext", callback_data="menu:set_fn_channel"),
+         InlineKeyboardButton("➕ Set Telegram", callback_data="menu:set_tg_channel")],
         [InlineKeyboardButton("🗑 Remove FileNext", callback_data="menu:removechannel"),
          InlineKeyboardButton("🗑 Remove Telegram", callback_data="menu:removetgchannel")],
         [InlineKeyboardButton("📤 Upload destination", callback_data="menu:destination")],
@@ -707,6 +708,27 @@ async def _process_selected(context, user_id: int, job: dict, url: str, progress
     )
 
 
+# Persistent shortcuts send ordinary text; intercept them before the URL/count handler.
+REPLY_ROWS = [
+    [("⬇️ Download", "download"), ("🕷 Collection", "collection")],
+    [("▶️ ADL", "adl"), ("🛑 Stop ADL", "stopadl")],
+    [("📋 Live jobs", "jobs"), ("🖥 System", "system")],
+    [("📤 Destination", "destination"), ("📢 Channels", "channel")],
+    [("🖼 Thumbnail", "destination"), ("⚙️ Settings", "settings")],
+    [("🛑 Cancel", "cancelmine"), ("🏠 Menu", "home")],
+]
+REPLY_ACTIONS = {label: action for row in REPLY_ROWS for label, action in row}
+REPLY_PATTERN = re.compile(r"^(?:" + "|".join(re.escape(label) for label in REPLY_ACTIONS) + r")$")
+
+
+def _reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[label for label, _ in row] for row in REPLY_ROWS],
+        resize_keyboard=True, is_persistent=True, one_time_keyboard=False,
+        input_field_placeholder="Send a video URL or choose an action",
+    )
+
+
 def _main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("⬇️ Download video", callback_data="menu:download"),
@@ -714,7 +736,7 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🎲 Random upload (ADL)", callback_data="menu:adl"),
          InlineKeyboardButton("📋 Live jobs", callback_data="menu:jobs")],
         [InlineKeyboardButton("🖥 System monitor", callback_data="menu:system"),
-         InlineKeyboardButton("📢 Upload channel", callback_data="menu:channel")],
+         InlineKeyboardButton("📢 Channels", callback_data="menu:channel")],
         [InlineKeyboardButton("📤 Upload destination", callback_data="menu:destination")],
         [InlineKeyboardButton("⚙️ Settings & controls", callback_data="menu:settings"),
          InlineKeyboardButton("❔ Help", callback_data="menu:help")],
@@ -726,14 +748,21 @@ def _back_keyboard() -> InlineKeyboardMarkup:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    _clear_pending_inputs(context, update.effective_user.id)
     await update.message.reply_text(
         "<b>⚡ FILENEXT CONTROL CENTER</b>\n"
         "<code>━━━━━━━━━━━━━━━━━━━━</code>\n"
-        "Welcome! Choose an action below.\n\n"
-        "📥 Send any supported video or collection URL to start processing.\n"
-        "📤 Choose FileNext, Telegram, or both in Upload destination.",
-        parse_mode="HTML", reply_markup=_main_menu_keyboard(),
+        "Choose a shortcut below or send a supported video or collection URL.",
+        parse_mode="HTML", reply_markup=_reply_keyboard(),
     )
+
+
+async def reply_menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    action = REPLY_ACTIONS.get(update.message.text.strip())
+    if action is None:
+        return
+    text, markup = await _menu_page(action, update.effective_user.id, context)
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
 
 
 async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -742,7 +771,28 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await _answer_callback_safely(query, "Opening menu…")
     action = query.data.split(":", 1)[1]
-    user_id = query.from_user.id
+    if action == "adl_start":
+        await adl_command(update, context)
+        return
+    text, markup = await _menu_page(action, query.from_user.id, context)
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+def _clear_pending_inputs(context, user_id: int):
+    data = context.application.bot_data
+    data.get("pending_channel_setup", {}).pop(user_id, None)
+    pending = data.get("pending_collection_counts", {}).pop(user_id, None)
+    if pending:
+        data.get("collection_choices", {}).pop(pending.get("selection_message_id"), None)
+
+
+async def _menu_page(action: str, user_id: int, context: ContextTypes.DEFAULT_TYPE):
+    if action in {"home", "download", "collection", "cancelmine", "channel", "set_fn_channel", "set_tg_channel"}:
+        _clear_pending_inputs(context, user_id)
     if action == "home":
         text = "<b>⚡ FILENEXT CONTROL CENTER</b>\n<code>━━━━━━━━━━━━━━━━━━━━</code>\nChoose an action below."
         markup = _main_menu_keyboard()
@@ -755,10 +805,9 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "adl":
         task = context.application.bot_data.get("adl_tasks", {}).get(user_id)
         running = bool(task and not task.done())
-        text = ("<b>🎲 RANDOM UPLOAD LOOP</b>\n\n<badge>" if False else "")
         text = ("<b>🎲 RANDOM UPLOAD LOOP</b>\n\n🟢 ADL is currently running." if running else
-                "<b>🎲 RANDOM UPLOAD LOOP</b>\n\n⚪ ADL is stopped.\n\nADL randomly selects videos from the single VePorn /videos feed page and uploads one at a time.\n\nUse /adl to start it.")
-        rows = [[InlineKeyboardButton("🛑 Stop ADL", callback_data="menu:stopadl")]] if running else []
+                "<b>🎲 RANDOM UPLOAD LOOP</b>\n\n⚪ ADL is stopped.\n\nADL randomly selects videos from the single VePorn /videos feed page and uploads one at a time.\n\nTap Start ADL to begin.")
+        rows = [[InlineKeyboardButton("🛑 Stop ADL", callback_data="menu:stopadl")]] if running else [[InlineKeyboardButton("▶️ Start ADL", callback_data="menu:adl_start")]]
         rows.append([InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")])
         markup = InlineKeyboardMarkup(rows)
     elif action == "stopadl":
@@ -784,13 +833,18 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         markup = _back_keyboard()
     elif action == "system":
         stats = await _collect_system_stats()
-        await query.edit_message_text(_render_system_stats(stats), parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
+        text = _render_system_stats(stats)
+        markup = InlineKeyboardMarkup([
             [InlineKeyboardButton("🔄 Refresh", callback_data="system_refresh")],
             [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")],
-        ]))
-        return
+        ])
     elif action == "channel":
         text, markup = await _channels_panel(user_id)
+    elif action in {"set_fn_channel", "set_tg_channel"}:
+        context.application.bot_data.setdefault("pending_channel_setup", {})[user_id] = action == "set_tg_channel"
+        kind = "Telegram video" if action == "set_tg_channel" else "FileNext link"
+        text = f"<b>📢 SET {kind.upper()} CHANNEL</b>\n\nSend a channel ID (starting with -100), @username, or forward a post from the channel. Make sure the bot is a channel admin."
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel setup", callback_data="menu:channel")]])
     elif action == "destination":
         text, markup = await _destination_panel(user_id)
     elif action in {"thumbnail_on", "thumbnail_off"}:
@@ -814,13 +868,18 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text, markup = await _channels_panel(user_id)
     elif action == "settings":
         text = "<b>⚙️ SETTINGS & CONTROLS</b>\n\n/setram MB — configure RAM protection\n/destination — choose upload destination\n/thumbnail — configure separate Telegram photo\n/setchannel — set FileNext link channel\n/settgchannel — set Telegram video channel\n/removechannel — remove FileNext channel\n/removetgchannel — remove Telegram channel\n/cancel — cancel your processes\n/cancelall — cancel all users’ processes"
-        markup = InlineKeyboardMarkup([[InlineKeyboardButton("📤 Upload destination", callback_data="menu:destination")], [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")]])
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📤 Destination & thumbnail", callback_data="menu:destination")],
+            [InlineKeyboardButton("📢 Channels", callback_data="menu:channel"), InlineKeyboardButton("🖥 System", callback_data="menu:system")],
+            [InlineKeyboardButton("🛑 Cancel my jobs", callback_data="menu:cancelmine")],
+            [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")],
+        ])
     elif action == "help":
         text = "<b>❔ HELP</b>\n\n• Send a video URL for a single upload.\n• Send a category/pornstar URL to scan a collection.\n• Use ADL for continuous random uploads.\n• Open Live jobs to cancel your active work.\n• System monitor shows CPU, RAM and RAM guard status."
         markup = _back_keyboard()
     else:
         text, markup = "Unknown menu action.", _back_keyboard()
-    await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+    return text, markup
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -884,9 +943,9 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
     async def progress(data: dict):
         job["state"].update(data)
 
-    async with lock:
-        async with global_job:
-            try:
+    try:
+        async with lock:
+            async with global_job:
                 for index, video_url in enumerate(urls, 1):
                     state = job["state"]
                     try:
@@ -927,20 +986,20 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                     phase="finished",
                     message=f"Collection complete • {job['state'].get('uploaded', 0)} uploaded • {job['state'].get('failed', 0)} failed",
                 )
-            except asyncio.CancelledError:
-                job["state"].update(phase="cancelled", message="Process cancelled by user")
-                raise
-            except Exception as exc:
-                log.exception("Collection download failed")
-                job["state"].update(phase="failed", message="Collection download failed", last_error=str(exc)[:300])
-            finally:
-                job["finished"] = True
-                wait = MIN_EDIT_INTERVAL - (time.monotonic() - job["last_edit"])
-                if wait > 0:
-                    await asyncio.sleep(wait)
-                await _edit_status(context, job, force=True)
-                refresh_task.cancel()
-                await asyncio.gather(refresh_task, return_exceptions=True)
+    except asyncio.CancelledError:
+        job["state"].update(phase="cancelled", message="Process cancelled by user")
+        raise
+    except Exception as exc:
+        log.exception("Collection download failed")
+        job["state"].update(phase="failed", message="Collection download failed", last_error=str(exc)[:300])
+    finally:
+        job["finished"] = True
+        wait = MIN_EDIT_INTERVAL - (time.monotonic() - job["last_edit"])
+        if wait > 0:
+            await asyncio.sleep(wait)
+        await _edit_status(context, job, force=True)
+        refresh_task.cancel()
+        await asyncio.gather(refresh_task, return_exceptions=True)
 
 
 async def collection_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -983,9 +1042,24 @@ async def collection_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not update.message.text:
+    if not update.message:
+        return
+    setup = context.application.bot_data.get("pending_channel_setup", {})
+    user_id = update.effective_user.id
+    if user_id in setup:
+        text = (update.message.text or "").strip()
+        forwarded_chat = getattr(getattr(update.message, "forward_origin", None), "chat", None)
+        if forwarded_chat is None and not re.fullmatch(r"(?:-100\d+|@[A-Za-z0-9_]+)", text):
+            await update.message.reply_text("Send a channel ID, @username, or forwarded channel post. Tap Menu to cancel.")
+            return
+        await _configure_channel(update, context, telegram=setup[user_id], target_override=text)
+        return
+    if not update.message.text:
         return
     current_task = asyncio.current_task()
+    if any(task is not current_task and not task.done() for task in active_processes.get(update.effective_user.id, ())):
+        await update.message.reply_text("You already have an active process. Use Live jobs or Cancel.")
+        return
     active_processes.setdefault(update.effective_user.id, set()).add(current_task)
     current_task.add_done_callback(lambda task: active_processes.get(update.effective_user.id, set()).discard(task))
     user_id = update.effective_user.id
@@ -1085,9 +1159,9 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async def progress(data: dict):
         job["state"].update(data)
 
-    async with lock:
-        async with global_job:
-            try:
+    try:
+        async with lock:
+            async with global_job:
                 if ram_guard.paused:
                     job["state"].update(phase="paused_ram", message="RAM limit reached; waiting for memory to fall below 80%.")
                 await ram_guard.wait_until_allowed()
@@ -1112,37 +1186,38 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                 elif channel_result is False:
                     log.error("Single-upload result was not delivered: configured channel publish failed.")
-            except asyncio.CancelledError:
-                job["state"].update(phase="cancelled", message="Process cancelled by user")
-                raise
-            except Exception as exc:
-                log.exception("Media job failed for user %s", user_id)
-                message = str(exc).replace(os.environ.get("FILENEXT_API_KEY", "___never_match___"), "[redacted]")
-                job["state"].update(phase="failed", message="Job failed", last_error=message[:350])
-            finally:
-                job["finished"] = True
-                wait = MIN_EDIT_INTERVAL - (time.monotonic() - job["last_edit"])
-                if wait > 0:
-                    await asyncio.sleep(wait)
-                await _edit_status(context, job, force=True)
-                refresh_task.cancel()
-                await asyncio.gather(refresh_task, return_exceptions=True)
+    except asyncio.CancelledError:
+        job["state"].update(phase="cancelled", message="Process cancelled by user")
+        raise
+    except Exception as exc:
+        log.exception("Media job failed for user %s", user_id)
+        message = str(exc).replace(os.environ.get("FILENEXT_API_KEY", "___never_match___"), "[redacted]")
+        job["state"].update(phase="failed", message="Job failed", last_error=message[:350])
+    finally:
+        job["finished"] = True
+        wait = MIN_EDIT_INTERVAL - (time.monotonic() - job["last_edit"])
+        if wait > 0:
+            await asyncio.sleep(wait)
+        await _edit_status(context, job, force=True)
+        refresh_task.cancel()
+        await asyncio.gather(refresh_task, return_exceptions=True)
 
 
 
 
 async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Start a continuous one-at-a-time random upload loop from VePorn /videos."""
+    message = update.effective_message
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
     tasks = context.application.bot_data.setdefault("adl_tasks", {})
     existing = tasks.get(user_id)
     if existing and not existing.done():
-        await update.message.reply_text("🎲 ADL is already running. Use /stopadl to stop it.")
+        await message.reply_text("🎲 ADL is already running. Use /stopadl to stop it.")
         return
     lock = user_locks.setdefault(user_id, asyncio.Lock())
-    if lock.locked():
-        await update.message.reply_text("You already have another job running. Finish or cancel it before starting ADL.")
+    if lock.locked() or any(not task.done() for task in active_processes.get(user_id, ())):
+        await message.reply_text("You already have another job running. Finish or cancel it before starting ADL.")
         return
 
     job = {
@@ -1154,7 +1229,7 @@ async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "uploaded": 0, "duplicates": 0, "failed": 0,
         },
     }
-    status = await update.message.reply_text(
+    status = await message.reply_text(
         _render(job), parse_mode="HTML", reply_markup=_keyboard()
     )
     job["message_id"] = status.message_id
@@ -1341,6 +1416,7 @@ async def post_init(application: Application):
         BotCommand("destination", "Select FileNext, Telegram or both"),
         BotCommand("thumbnail", "Enable or disable separate Telegram thumbnail"),
         BotCommand("start", "Start the bot"),
+        BotCommand("menu", "Restore the reply keyboard"),
         BotCommand("help", "Show help and available features"),
         BotCommand("system", "Show CPU and RAM usage"),
         BotCommand("setram", "Set the RAM safety limit in MB"),
@@ -1399,7 +1475,7 @@ def main():
            .request(telegram_request)
            .get_updates_request(polling_request)
            .post_init(post_init).post_shutdown(post_shutdown).build())
-    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler(["start", "menu"], start))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["system", "stats"], system_command))
@@ -1420,7 +1496,8 @@ def main():
     app.add_handler(CommandHandler("adl", adl_command))
     app.add_handler(CommandHandler("stopadl", stopadl_command))
     app.add_handler(CallbackQueryHandler(collection_choice, pattern="^collection_(all|custom):"))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(REPLY_PATTERN), reply_menu_handler))
+    app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, handle_url, block=False))
     app.add_error_handler(error_handler)
     log.info("FileNext bot starting; upload workers=%s delete_after_upload=%s", pipeline.uploader.workers, pipeline.delete_after_upload)
     app.run_polling(drop_pending_updates=True)
