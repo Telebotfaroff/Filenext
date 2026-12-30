@@ -40,9 +40,11 @@ SCHEMA = (
         channel_id BIGINT NOT NULL,
         channel_title TEXT NOT NULL DEFAULT '',
         channel_username TEXT,
+        telegram_upload_enabled BOOLEAN NOT NULL DEFAULT FALSE,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
     """,
+    "ALTER TABLE filenext_upload_channels ADD COLUMN IF NOT EXISTS telegram_upload_enabled BOOLEAN NOT NULL DEFAULT FALSE",
 )
 
 
@@ -231,10 +233,21 @@ class DuplicateStore:
             return None
         async with pool.acquire() as connection:
             row = await connection.fetchrow(
-                "SELECT channel_id, channel_title, channel_username FROM filenext_upload_channels WHERE user_id = $1",
+                "SELECT channel_id, channel_title, channel_username, telegram_upload_enabled FROM filenext_upload_channels WHERE user_id = $1",
                 user_id,
             )
         return dict(row) if row else None
+
+    async def set_telegram_upload(self, user_id: int, enabled: bool) -> bool:
+        pool = await self._get_pool()
+        if pool is None:
+            raise RuntimeError("DATABASE_URL is required to manage Telegram upload settings.")
+        async with pool.acquire() as connection:
+            result = await connection.execute(
+                "UPDATE filenext_upload_channels SET telegram_upload_enabled = $2, updated_at = NOW() WHERE user_id = $1",
+                user_id, enabled,
+            )
+        return result.endswith("1")
 
     async def remove_upload_channel(self, user_id: int) -> bool:
         pool = await self._get_pool()
