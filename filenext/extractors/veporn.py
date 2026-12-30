@@ -283,8 +283,25 @@ class VePornExtractor(BaseExtractor):
                     raise ExtractionError(f"Could not validate media URL: {exc}") from exc
 
             thumb = video.get("thumbnailUrl")
-            if isinstance(thumb, list):
-                thumb = thumb[0] if thumb else None
+            # VideoObject may expose multiple thumbnail sizes or ImageObject entries.
+            # Prefer the largest declared dimensions instead of blindly taking item 0.
+            candidates = thumb if isinstance(thumb, list) else ([thumb] if thumb else [])
+            normalized = []
+            for candidate in candidates:
+                if isinstance(candidate, dict):
+                    candidate_url = candidate.get("url") or candidate.get("contentUrl")
+                    width = candidate.get("width") or 0
+                    height = candidate.get("height") or 0
+                    try:
+                        resolution = int(width) * int(height)
+                    except (TypeError, ValueError):
+                        resolution = 0
+                else:
+                    candidate_url, resolution = candidate, 0
+                if candidate_url:
+                    normalized.append((resolution, str(candidate_url)))
+            normalized.sort(key=lambda item: item[0], reverse=True)
+            thumb = normalized[0][1] if normalized else None
             if not thumb:
                 thumb = (parser.images.get("og:image") or parser.images.get("og:image:url")
                          or parser.images.get("twitter:image") or parser.images.get("twitter:image:src"))
