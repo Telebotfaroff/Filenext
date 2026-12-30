@@ -376,6 +376,77 @@ async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _answer_callback_safely(query, "This process is no longer running.", show_alert=True)
 
 
+async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: int, caption: str, thumbnail: bytes | None) -> bool:
+    """Publish a completed FileNext result to this user's configured channel."""
+    if not pipeline or not pipeline.duplicates.configured:
+        return False
+    try:
+        channel = await pipeline.duplicates.get_upload_channel(user_id)
+        if not channel:
+            return False
+        chat_id = int(channel["channel_id"])
+        if thumbnail:
+            await context.bot.send_photo(chat_id=chat_id, photo=BytesIO(thumbnail), caption=caption[:1024], parse_mode="HTML")
+        else:
+            await context.bot.send_message(chat_id=chat_id, text=caption, parse_mode="HTML", disable_web_page_preview=False)
+        log.info("Published FileNext result to configured channel %s for user %s", chat_id, user_id)
+        return True
+    except Exception:
+        log.exception("Could not publish FileNext result to the user's configured upload channel")
+        return False
+
+
+async def setchannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Set a user's upload channel using a forwarded post or @username/channel ID."""
+    if not pipeline or not pipeline.duplicates.configured:
+        await update.message.reply_text("⚠️ Persistent channel settings require DATABASE_URL. Add your Neon database first.")
+        return
+    message = update.message
+    chat = None
+    if message.forward_from_chat:
+        chat = message.forward_from_chat
+    elif getattr(message, "forward_origin", None) and getattr(message.forward_origin, "chat", None):
+        chat = message.forward_origin.chat
+    elif context.args and len(context.args) == 1:
+        target = context.args[0].strip()
+        try:
+            chat = await context.bot.get_chat(int(target) if target.lstrip("-").isdigit() else target)
+        except (ValueError, TelegramError) as exc:
+            await message.reply_text(f"⚠️ Could not access that channel: {html.escape(str(exc)[:250])}")
+            return
+    else:
+        await message.reply_text("Send /setchannel @channelusername or /setchannel -1001234567890. You can also forward a post from a private channel. Make sure the bot is an administrator with permission to post.")
+        return
+    try:
+        await context.bot.send_message(chat_id=chat.id, text="✅ FileNext upload channel connected.", disable_web_page_preview=True)
+        await pipeline.duplicates.set_upload_channel(update.effective_user.id, int(chat.id), chat.title or chat.full_name or str(chat.id), getattr(chat, "username", None))
+        label = f"@{chat.username}" if getattr(chat, "username", None) else str(chat.id)
+        await message.reply_text(f"✅ Upload channel saved: <b>{html.escape(label)}</b>", parse_mode="HTML")
+    except Exception as exc:
+        log.exception("Could not configure upload channel")
+        await message.reply_text("⚠️ I could not post in that channel, so it was not saved. Add the bot as an administrator with permission to post, then try again.\n" + f"<code>{html.escape(str(exc)[:220])}</code>", parse_mode="HTML")
+
+
+async def channel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not pipeline or not pipeline.duplicates.configured:
+        await update.message.reply_text("DATABASE_URL is required for saved upload-channel settings.")
+        return
+    channel = await pipeline.duplicates.get_upload_channel(update.effective_user.id)
+    if not channel:
+        await update.message.reply_text("No upload channel is configured. Use /setchannel.")
+        return
+    label = f"@{channel.get('channel_username')}" if channel.get("channel_username") else str(channel["channel_id"])
+    await update.message.reply_text(f"📢 <b>Upload channel</b>\n{html.escape(channel['channel_title'])}\n<code>{html.escape(label)}</code>", parse_mode="HTML")
+
+
+async def removechannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not pipeline or not pipeline.duplicates.configured:
+        await update.message.reply_text("DATABASE_URL is required for saved upload-channel settings.")
+        return
+    removed = await pipeline.duplicates.remove_upload_channel(update.effective_user.id)
+    await update.message.reply_text("✅ Upload channel removed." if removed else "No upload channel was configured.")
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Send a video URL, VePorn category URL, or pornstar page URL. I will download it "
@@ -386,7 +457,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Commands:\n/start — introduction\n/help — help\n/system — CPU & RAM usage\n/stats — system stats\n/setram MB — set RAM safety limit (0 disables)\n"
-        "/cancel — cancel your job\n/cancelall — cancel all jobs\n/adl — random upload loop\n/stopadl — stop random upload loop\n\n"
+        "/cancel — cancel your job\n/cancelall — cancel all jobs\n/adl — random upload loop\n/stopadl — stop random upload loop\n"
+        "/setchannel — set upload channel\n/channel — show upload channel\n/removechannel — remove upload channel\n\n"
         "Send a video URL, direct video URL, VePorn category, or pornstar page to start a job. "
         "The live status shows crawl, download, and FileNext upload progress."
     )
@@ -481,6 +553,7 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                         else:
                             await context.bot.send_message(chat_id=chat_id, text=caption,
                                                            parse_mode="HTML", disable_web_page_preview=True)
+                        await _publish_upload_channel(context, user_id, caption, thumbnail)
                     except Exception as item_exc:
                         log.exception("Collection item failed: %s", video_url)
                         state["failed"] = state.get("failed", 0) + 1
@@ -674,6 +747,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
                                                    parse_mode="HTML", disable_web_page_preview=True)
+                await _publish_upload_channel(context, user_id, caption, thumbnail)
             except asyncio.CancelledError:
                 job["state"].update(phase="cancelled", message="Process cancelled by user")
                 raise
@@ -765,6 +839,7 @@ async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         else:
                             await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
                                 parse_mode="HTML", disable_web_page_preview=True)
+                        await _publish_upload_channel(context, user_id, caption, thumbnail)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -829,6 +904,9 @@ async def post_init(application: Application):
         except Exception:
             log.exception("Could not initialize Neon duplicate registry; configured DB requests will retry on demand.")
     await application.bot.set_my_commands([
+        BotCommand("setchannel", "Set the FileNext upload channel"),
+        BotCommand("channel", "Show the saved upload channel"),
+        BotCommand("removechannel", "Remove the saved upload channel"),
         BotCommand("start", "Start the bot"),
         BotCommand("help", "Show help and available features"),
         BotCommand("system", "Show CPU and RAM usage"),
@@ -878,6 +956,9 @@ def main():
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["system", "stats"], system_command))
     app.add_handler(CommandHandler("setram", setram_command))
+    app.add_handler(CommandHandler("setchannel", setchannel_command))
+    app.add_handler(CommandHandler("channel", channel_command))
+    app.add_handler(CommandHandler("removechannel", removechannel_command))
     app.add_handler(CallbackQueryHandler(refresh_system_stats, pattern="^system_refresh$"))
     app.add_handler(CallbackQueryHandler(refresh_status, pattern="^job_refresh$"))
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern="^job_cancel($|_all$|_user$)"))
