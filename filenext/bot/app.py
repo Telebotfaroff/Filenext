@@ -124,6 +124,14 @@ def _render(job: dict) -> str:
             f"├ ♻️ Duplicates skipped: <b>{state.get('duplicates', 0)}</b>",
             f"└ ❌ Failed: <b>{state.get('failed', 0)}</b>",
         ]
+    elif job.get("adl"):
+        lines += [
+            "",
+            "<b>🎲 RANDOM UPLOAD LOOP</b>",
+            f"├ ✅ Uploaded: <b>{state.get('uploaded', 0)}</b>",
+            f"├ ♻️ Duplicates: <b>{state.get('duplicates', 0)}</b>",
+            f"└ ❌ Failed: <b>{state.get('failed', 0)}</b>",
+        ]
 
     lines += ["", "<b>🎞 CURRENT FILE</b>", f"└ <code>{filename}</code>"]
 
@@ -918,6 +926,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Start a continuous one-at-a-time random upload loop from VePorn /videos."""
     user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
     tasks = context.application.bot_data.setdefault("adl_tasks", {})
     existing = tasks.get(user_id)
     if existing and not existing.done():
@@ -927,105 +936,170 @@ async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if lock.locked():
         await update.message.reply_text("You already have another job running. Finish or cancel it before starting ADL.")
         return
+
+    job = {
+        "chat_id": chat_id, "message_id": 0, "owner_id": user_id,
+        "collection": False, "adl": True, "finished": False,
+        "last_edit": 0.0, "task": None,
+        "state": {
+            "phase": "queued", "message": "Starting the random upload loop…",
+            "uploaded": 0, "duplicates": 0, "failed": 0,
+        },
+    }
     status = await update.message.reply_text(
-        "🎲 <b>ADL STARTED</b>\n\n"
-        "Source: <a href=\"https://veporn.com/videos\">VePorn /videos</a>\n"
-        "Mode: random, one video at a time\n"
-        "Pagination: disabled (single feed page)\n"
-        "Use /stopadl to stop.",
-        parse_mode="HTML", disable_web_page_preview=True,
+        _render(job), parse_mode="HTML", reply_markup=_keyboard()
     )
+    job["message_id"] = status.message_id
+    jobs = context.application.bot_data.setdefault("active_statuses", {})
+    jobs[status.message_id] = job
+    if len(jobs) > 50:
+        for old_id in list(jobs)[:-50]:
+            jobs.pop(old_id, None)
+
     async def worker():
+        current_task = asyncio.current_task()
+        job["task"] = current_task
         seen: set[str] = set()
-        uploaded = skipped = failed = 0
+        uploaded = duplicates = failed = 0
+        refresh_task = asyncio.create_task(_auto_refresh(context, job))
+        active_processes.setdefault(user_id, set()).add(current_task)
         try:
             async with lock:
                 while True:
+                    if ram_guard.paused:
+                        job["state"].update(
+                            phase="paused_ram",
+                            message="RAM limit reached; waiting for memory to fall below 80%.",
+                        )
+                        await _edit_status(context, job)
                     await ram_guard.wait_until_allowed()
+                    job["state"].update(
+                        phase="crawling", message="Scanning the current VePorn /videos feed…"
+                    )
+                    await _edit_status(context, job)
                     extractor = pipeline.registry.resolve("https://veporn.com/videos")
                     candidates = await extractor.list_video_urls("https://veporn.com/videos")
                     fresh = [url for url in candidates if url not in seen]
                     if not fresh:
-                        await status.edit_text(
-                            "🎲 <b>ADL WAITING</b>\n\n"
-                            f"✅ Uploaded: <b>{uploaded}</b>\n"
-                            f"♻️ Seen/skipped: <b>{skipped}</b>\n"
-                            f"❌ Failed: <b>{failed}</b>\n\n"
-                            "No new videos on the current /videos feed. Checking again in 60 seconds.\n"
-                            "Use /stopadl to stop.",
-                            parse_mode="HTML",
+                        job["state"].update(
+                            phase="crawling",
+                            message="No new videos on this feed page. Checking again in 60 seconds.",
                         )
+                        await _edit_status(context, job, force=True)
                         await asyncio.sleep(60)
                         continue
+
                     video_url = random.choice(fresh)
                     seen.add(video_url)
+                    job["state"].update(
+                        phase="extracting",
+                        message=f"Preparing video {len(seen)} from the current feed…",
+                        filename="Preparing video…",
+                        last_error="",
+                    )
+                    await _edit_status(context, job, force=True)
+
+                    adl_metadata = {}
+                    async def adl_progress(data: dict):
+                        adl_metadata.update(data)
+                        job["state"].update(data)
+                        await _edit_status(context, job)
+
                     try:
-                        adl_metadata = {}
-                        async def adl_progress(data: dict):
-                            adl_metadata.update(data)
-                        result, thumbnail = await pipeline.process_with_thumbnail(video_url, progress_callback=adl_progress)
+                        result, thumbnail = await pipeline.process_with_thumbnail(
+                            video_url, progress_callback=adl_progress
+                        )
                         if result.duplicate:
-                            skipped += 1
+                            duplicates += 1
                             outcome = "♻️ Duplicate found — existing FileNext link reused"
                         else:
                             uploaded += 1
                             outcome = "✅ Uploaded to FileNext"
+
+                        job["state"].update(
+                            phase="crawling",
+                            uploaded=uploaded,
+                            duplicates=duplicates,
+                            failed=failed,
+                            message=f"{outcome}. Selecting the next video…",
+                            filename=result.name,
+                            last_error="",
+                        )
                         caption = (
-                            f"<b>{outcome}</b>\n\n"
-                            f"<b>File:</b> <code>{html.escape(result.name)}</code>\n"
-                            f"<b>Size:</b> {_fmt_size(result.size)}\n"
-                            f"<b>FileNext:</b> {result.share_url}\n\n"
-                            f"🎲 ADL totals: {uploaded} uploaded • {skipped} duplicates • {failed} failed"
+                            f"<b>{outcome}</b>\\n\\n"
+                            f"<b>File:</b> <code>{html.escape(result.name)}</code>\\n"
+                            f"<b>Size:</b> {_fmt_size(result.size)}\\n"
+                            f"<b>FileNext:</b> {result.share_url}\\n\\n"
+                            f"🎲 ADL totals: {uploaded} uploaded • {duplicates} duplicates • {failed} failed"
                         )
                         if thumbnail:
                             try:
                                 await context.bot.send_photo(
-                                    chat_id=update.effective_chat.id, photo=BytesIO(thumbnail),
+                                    chat_id=chat_id, photo=BytesIO(thumbnail),
                                     caption=caption[:1024], parse_mode="HTML",
                                 )
                             except Exception:
                                 log.exception("ADL thumbnail preview failed")
-                                await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
-                                    parse_mode="HTML", disable_web_page_preview=True)
+                                await context.bot.send_message(
+                                    chat_id=chat_id, text=caption,
+                                    parse_mode="HTML", disable_web_page_preview=True,
+                                )
                         else:
-                            await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
-                                parse_mode="HTML", disable_web_page_preview=True)
-                        await _publish_upload_channel(context, user_id, result, thumbnail, adl_metadata)
+                            await context.bot.send_message(
+                                chat_id=chat_id, text=caption,
+                                parse_mode="HTML", disable_web_page_preview=True,
+                            )
+                        await _publish_upload_channel(
+                            context, user_id, result, thumbnail, adl_metadata
+                        )
+                        await _edit_status(context, job, force=True)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
                         failed += 1
                         log.exception("ADL item failed: %s", video_url)
+                        job["state"].update(
+                            phase="crawling", uploaded=uploaded,
+                            duplicates=duplicates, failed=failed,
+                            message="This video failed. Moving to the next one…",
+                            last_error=str(exc)[:180],
+                        )
+                        await _edit_status(context, job, force=True)
                         await context.bot.send_message(
-                            chat_id=update.effective_chat.id,
+                            chat_id=chat_id,
                             text=f"⚠️ ADL item failed: {html.escape(str(exc)[:250])}",
                         )
         except asyncio.CancelledError:
             log.info("ADL stopped for user %s", user_id)
-            try:
-                await status.edit_text(
-                    "🛑 <b>ADL STOPPED</b>\n\n"
-                    f"✅ Uploaded: <b>{uploaded}</b>\n"
-                    f"♻️ Duplicates: <b>{skipped}</b>\n"
-                    f"❌ Failed: <b>{failed}</b>",
-                    parse_mode="HTML",
-                )
-            except TelegramError:
-                pass
+            job["state"].update(
+                phase="cancelled", uploaded=uploaded,
+                duplicates=duplicates, failed=failed,
+                message="ADL stopped by user.",
+            )
             raise
         except Exception as exc:
             log.exception("ADL loop crashed")
-            await context.bot.send_message(
-                chat_id=update.effective_chat.id,
-                text=f"⚠️ ADL stopped due to an error: {html.escape(str(exc)[:250])}",
+            job["state"].update(
+                phase="failed", uploaded=uploaded,
+                duplicates=duplicates, failed=failed,
+                message="ADL stopped because of an error.",
+                last_error=str(exc)[:250],
             )
         finally:
-            if tasks.get(user_id) is asyncio.current_task():
+            job["finished"] = True
+            wait = MIN_EDIT_INTERVAL - (time.monotonic() - job["last_edit"])
+            if wait > 0:
+                await asyncio.sleep(wait)
+            await _edit_status(context, job, force=True)
+            refresh_task.cancel()
+            await asyncio.gather(refresh_task, return_exceptions=True)
+            active_processes.get(user_id, set()).discard(current_task)
+            if tasks.get(user_id) is current_task:
                 tasks.pop(user_id, None)
-            active_processes.get(user_id, set()).discard(asyncio.current_task())
 
     task = asyncio.create_task(worker(), name=f"adl-{user_id}")
     tasks[user_id] = task
+    job["task"] = task
     active_processes.setdefault(user_id, set()).add(task)
 
 
