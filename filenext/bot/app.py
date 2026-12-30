@@ -117,6 +117,9 @@ def _render(job: dict) -> str:
         f"<b>{phase_label}</b>",
     ]
 
+    if state.get("destination"):
+        lines.append(f"📍 {html.escape(state['destination'])}")
+
     if job.get("collection"):
         lines += [
             "",
@@ -420,15 +423,8 @@ async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _answer_callback_safely(query, "This process is no longer running.", show_alert=True)
 
 
-async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: int, result, thumbnail: bytes | None = None, metadata: dict | None = None) -> bool | None:
+async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: int, result, thumbnail: bytes | None = None, metadata: dict | None = None, *, channel: dict | None) -> bool | None:
     """Publish to the configured channel; return None only when no channel is configured."""
-    if not pipeline or not pipeline.duplicates.configured:
-        return None
-    try:
-        channel = await pipeline.duplicates.get_upload_channel(user_id)
-    except Exception:
-        log.exception("Could not look up the user's configured upload channel")
-        return None
     if not channel:
         return None
     try:
@@ -527,55 +523,115 @@ async def removechannel_command(update: Update, context: ContextTypes.DEFAULT_TY
     await update.message.reply_text("✅ Upload channel removed." if removed else "No upload channel was configured.")
 
 
-async def telegram_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Enable or disable actual WZGram video delivery to the saved channel."""
+DESTINATION_LABELS = {"filenext": "☁️ FileNext only", "telegram": "📤 Telegram only", "both": "🔄 Both FileNext + Telegram"}
+
+
+async def _destination_panel(user_id: int):
     if not pipeline or not pipeline.duplicates.configured:
-        await update.message.reply_text("DATABASE_URL is required for Telegram upload settings.")
-        return
-    channel = await pipeline.duplicates.get_upload_channel(update.effective_user.id)
-    if not channel:
-        await update.message.reply_text("Set an upload channel first with /setchannel.")
-        return
-    value = (context.args[0].lower() if context.args else "status")
-    if value in {"on", "enable", "enabled"}:
-        await pipeline.duplicates.set_telegram_upload(update.effective_user.id, True)
-        await update.message.reply_text("✅ WZGram Telegram video upload enabled for the saved channel.")
-    elif value in {"off", "disable", "disabled"}:
-        await pipeline.duplicates.set_telegram_upload(update.effective_user.id, False)
-        await update.message.reply_text("⏸ WZGram Telegram video upload disabled.")
-    elif value in {"status", "show"}:
-        state = "ON" if channel.get("telegram_upload_enabled") else "OFF"
-        await update.message.reply_text(f"📤 Telegram video upload: <b>{state}</b>", parse_mode="HTML")
-    else:
-        await update.message.reply_text("Usage: /telegram on, /telegram off, or /telegram status")
+        return "DATABASE_URL is required to save upload destinations.", _back_keyboard()
+    mode = await pipeline.duplicates.get_upload_destination(user_id)
+    channel = await pipeline.duplicates.get_upload_channel(user_id)
+    target = html.escape(channel["channel_title"]) if channel else "Your chat"
+    status = "Ready" if telegram_uploader and telegram_uploader.started else "Not connected"
+    text = (
+        "<b>📤 UPLOAD DESTINATION</b>\n\n"
+        f"Current: <b>{DESTINATION_LABELS[mode]}</b>\n"
+        f"Delivery target: <b>{target}</b>\n"
+        f"WZGram: <b>{status}</b>\n\n"
+        "Choose where future videos should be uploaded."
+    )
+    rows = [[InlineKeyboardButton(("✅ " if mode == value else "") + label,
+                                  callback_data=f"menu:destination_{value}")]
+            for value, label in DESTINATION_LABELS.items()]
+    rows.append([InlineKeyboardButton("📢 Upload channel", callback_data="menu:channel"),
+                 InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")])
+    return text, InlineKeyboardMarkup(rows)
 
 
-def _telegram_callback(context, user_id: int, job: dict):
+async def _set_destination(user_id: int, mode: str):
+    if not pipeline or not pipeline.duplicates.configured:
+        raise RuntimeError("DATABASE_URL is required to save upload destinations.")
+    if mode in {"telegram", "both"} and not (telegram_uploader and telegram_uploader.started):
+        raise RuntimeError("WZGram is not connected. Check API_ID and API_HASH and restart the bot.")
+    await pipeline.duplicates.set_upload_destination(user_id, mode)
+
+
+async def destination_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.args:
+        mode = context.args[0].lower()
+        if mode not in DESTINATION_LABELS:
+            await update.message.reply_text("Usage: /destination filenext, /destination telegram, or /destination both")
+            return
+        try:
+            await _set_destination(update.effective_user.id, mode)
+        except RuntimeError as exc:
+            await update.message.reply_text(str(exc))
+            return
+    text, markup = await _destination_panel(update.effective_user.id)
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+async def telegram_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Legacy switch: on means both, off means FileNext only."""
+    value = context.args[0].lower() if context.args else "status"
+    if value in {"on", "enable", "enabled", "off", "disable", "disabled"}:
+        mode = "both" if value in {"on", "enable", "enabled"} else "filenext"
+        try:
+            await _set_destination(update.effective_user.id, mode)
+        except RuntimeError as exc:
+            await update.message.reply_text(str(exc))
+            return
+    elif value not in {"status", "show"}:
+        await update.message.reply_text("Usage: /telegram on, /telegram off, or /destination")
+        return
+    text, markup = await _destination_panel(update.effective_user.id)
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+def _telegram_callback(context, chat_id: int, job: dict):
     async def deliver(path, media, result, thumbnail):
-        if not telegram_uploader or not telegram_uploader.started or not pipeline or not pipeline.duplicates.configured:
-            return
-        channel = await pipeline.duplicates.get_upload_channel(user_id)
-        if not channel or not channel.get("telegram_upload_enabled"):
-            return
+        if not telegram_uploader or not telegram_uploader.started:
+            raise RuntimeError("WZGram is not connected.")
         duration = _fmt_duration(media.duration)
         caption = (
             '<a href="https://t.me/lokidevx">☁️ DEVX</a> · <b>TELEGRAM VIDEO</b>\n\n'
             f'🎬 <b>{html.escape(str(media.title))}</b>'
             + (f'\n⏱ {html.escape(duration)}' if duration else '')
-            + f'\n\n🔗 {html.escape(result.share_url)}'
+            + (f'\n\n🔗 {html.escape(result.share_url)}' if result.share_url else '')
         )
+        started = time.monotonic()
         def progress(current: int, total: int):
+            speed = current / max(time.monotonic() - started, 0.01)
             job["state"].update(
                 phase="telegram_upload", bytes_done=current, bytes_total=total,
-                speed=0, eta=None, message="Uploading video to Telegram…",
+                speed=speed, eta=(total-current)/speed if speed else None,
+                message="Uploading video to Telegram…",
             )
         await telegram_uploader.send_video(
-            int(channel["channel_id"]), path, caption=caption,
+            chat_id, path, caption=caption,
             thumb=thumbnail, duration=int(float(media.duration)) if str(media.duration or "").isdigit() else None,
             progress=progress,
         )
-        job["state"].update(phase="upload", message="Telegram video uploaded to the channel.")
     return deliver
+
+
+async def _process_selected(context, user_id: int, job: dict, url: str, progress):
+    # Snapshot selection per item. A change applies to the next item, not mid-transfer.
+    mode = await pipeline.duplicates.get_upload_destination(user_id)
+    channel = await pipeline.duplicates.get_upload_channel(user_id)
+    job["upload_channel"] = channel
+    job["state"]["destination"] = DESTINATION_LABELS[mode]
+    target = int(channel["channel_id"]) if channel else int(user_id)
+    if mode in {"telegram", "both"}:
+        if not telegram_uploader or not telegram_uploader.started:
+            raise RuntimeError("WZGram is not connected. Check API_ID and API_HASH.")
+        callback = _telegram_callback(context, target, job)
+    else:
+        callback = None
+    return await pipeline.process_with_thumbnail(
+        url, progress_callback=progress, telegram_upload_callback=callback,
+        destination=mode, telegram_chat_id=target if callback else None,
+    )
 
 
 def _main_menu_keyboard() -> InlineKeyboardMarkup:
@@ -586,6 +642,7 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
          InlineKeyboardButton("📋 Live jobs", callback_data="menu:jobs")],
         [InlineKeyboardButton("🖥 System monitor", callback_data="menu:system"),
          InlineKeyboardButton("📢 Upload channel", callback_data="menu:channel")],
+        [InlineKeyboardButton("📤 Upload destination", callback_data="menu:destination")],
         [InlineKeyboardButton("⚙️ Settings & controls", callback_data="menu:settings"),
          InlineKeyboardButton("❔ Help", callback_data="menu:help")],
     ])
@@ -601,7 +658,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<code>━━━━━━━━━━━━━━━━━━━━</code>\n"
         "Welcome! Choose an action below.\n\n"
         "📥 Send any supported video or collection URL to start processing.\n"
-        "☁️ Files are uploaded to FileNext; Telegram is used for controls and previews.",
+        "📤 Choose FileNext, Telegram, or both in Upload destination.",
         parse_mode="HTML", reply_markup=_main_menu_keyboard(),
     )
 
@@ -666,35 +723,34 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             channel = await pipeline.duplicates.get_upload_channel(user_id)
             if channel:
                 label = f"@{channel.get('channel_username')}" if channel.get("channel_username") else str(channel["channel_id"])
-                telegram_state = "ON" if channel.get("telegram_upload_enabled") else "OFF"
-                text = f"<b>📢 UPLOAD CHANNEL</b>\n\n🟢 <b>{html.escape(channel['channel_title'])}</b>\n<code>{html.escape(label)}</code>\n\n📤 Telegram video upload: <b>{telegram_state}</b>"
+                telegram_state = DESTINATION_LABELS[await pipeline.duplicates.get_upload_destination(user_id)]
+                text = f"<b>📢 UPLOAD CHANNEL</b>\n\n🟢 <b>{html.escape(channel['channel_title'])}</b>\n<code>{html.escape(label)}</code>\n\n📤 Destination: <b>{telegram_state}</b>"
             else:
                 text = "<b>📢 UPLOAD CHANNEL</b>\n\n⚪ No channel configured. Add the bot as a channel admin, then use /setchannel @username or forward a channel post with /setchannel."
         markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton("📤 Enable Telegram video", callback_data="menu:telegram_on"),
-             InlineKeyboardButton("⏸ Disable Telegram video", callback_data="menu:telegram_off")],
+            [InlineKeyboardButton("📤 Upload destination", callback_data="menu:destination")],
             [InlineKeyboardButton("🗑 Remove channel", callback_data="menu:removechannel")],
             [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")],
         ])
-    elif action in {"telegram_on", "telegram_off"}:
-        enabled = action == "telegram_on"
-        if not pipeline or not pipeline.duplicates.configured:
-            text = "DATABASE_URL is required for Telegram upload settings."
+    elif action == "destination":
+        text, markup = await _destination_panel(user_id)
+    elif action.startswith("destination_") or action in {"telegram_on", "telegram_off"}:
+        mode = {"telegram_on": "both", "telegram_off": "filenext"}.get(action, action.removeprefix("destination_"))
+        if mode not in DESTINATION_LABELS:
+            text, markup = "Unknown destination.", _back_keyboard()
         else:
-            channel = await pipeline.duplicates.get_upload_channel(user_id)
-            if not channel:
-                text = "Set an upload channel first with /setchannel."
-            else:
-                await pipeline.duplicates.set_telegram_upload(user_id, enabled)
-                text = "✅ Telegram video upload enabled." if enabled else "⏸ Telegram video upload disabled."
-        markup = _back_keyboard()
+            try:
+                await _set_destination(user_id, mode)
+                text, markup = await _destination_panel(user_id)
+            except RuntimeError as exc:
+                text, markup = html.escape(str(exc)), _back_keyboard()
     elif action == "removechannel":
         removed = bool(pipeline and pipeline.duplicates.configured and await pipeline.duplicates.remove_upload_channel(user_id))
         text = "✅ Upload channel removed." if removed else "No saved upload channel was found."
         markup = _back_keyboard()
     elif action == "settings":
-        text = "<b>⚙️ SETTINGS & CONTROLS</b>\n\n/setram MB — configure RAM protection\n/setchannel — connect a channel\n/removechannel — disconnect channel\n/cancel — cancel your processes\n/cancelall — cancel all users’ processes"
-        markup = _back_keyboard()
+        text = "<b>⚙️ SETTINGS & CONTROLS</b>\n\n/setram MB — configure RAM protection\n/destination — choose upload destination\n/setchannel — connect a channel\n/removechannel — disconnect channel\n/cancel — cancel your processes\n/cancelall — cancel all users’ processes"
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("📤 Upload destination", callback_data="menu:destination")], [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")]])
     elif action == "help":
         text = "<b>❔ HELP</b>\n\n• Send a video URL for a single upload.\n• Send a category/pornstar URL to scan a collection.\n• Use ADL for continuous random uploads.\n• Open Live jobs to cancel your active work.\n• System monitor shows CPU, RAM and RAM guard status."
         markup = _back_keyboard()
@@ -774,10 +830,7 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                         if ram_guard.paused:
                             state.update(phase="paused_ram", message="RAM limit reached; waiting for memory to fall below 80%.")
                         await ram_guard.wait_until_allowed()
-                        result, thumbnail = await pipeline.process_with_thumbnail(
-                            video_url, progress_callback=progress,
-                            telegram_upload_callback=_telegram_callback(context, user_id, job),
-                        )
+                        result, thumbnail = await _process_selected(context, user_id, job, video_url, progress)
                         if result.duplicate:
                             state["duplicates"] = state.get("duplicates", 0) + 1
                             state.update(phase="crawling", message=f"Duplicate skipped {index} of {len(urls)}")
@@ -786,13 +839,15 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                             state["uploaded"] = state.get("uploaded", 0) + 1
                             state.update(phase="crawling", message=f"Uploaded {index} of {len(urls)}")
                             caption_title = f"<b>✅ Upload complete ({index}/{len(urls)})</b>"
+                        if not result.share_url:
+                            continue
                         caption = (
                             f"{caption_title}\n\n"
                             f"<b>File:</b> <code>{html.escape(result.name)}</code>\n"
                             f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}"
                         )
                         channel_result = await _publish_upload_channel(
-                            context, user_id, result, thumbnail, state
+                            context, user_id, result, thumbnail, state, channel=job["upload_channel"]
                         )
                         if channel_result is None:
                             await _send_result_to_user(
@@ -974,19 +1029,18 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await ram_guard.wait_until_allowed()
                 job["state"].update(phase="extracting", message="Extracting metadata…")
                 await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
-                result, thumbnail = await pipeline.process_with_thumbnail(
-                    url, progress_callback=progress,
-                    telegram_upload_callback=_telegram_callback(context, user_id, job),
-                )
+                result, thumbnail = await _process_selected(context, user_id, job, url, progress)
                 job["state"].update(
                     phase="finished",
-                    message="Duplicate detected — existing FileNext upload reused" if result.duplicate else "Upload complete",
+                    message="Duplicate detected — existing delivery reused" if result.duplicate else "Upload complete",
                 )
+                if not result.share_url:
+                    return
                 caption_title = "<b>♻️ Duplicate detected — existing upload reused</b>" if result.duplicate else "<b>✅ Upload complete</b>"
                 caption = (f"{caption_title}\n\n<b>File:</b> <code>{html.escape(result.name)}</code>\n"
                            f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}")
                 channel_result = await _publish_upload_channel(
-                    context, user_id, result, thumbnail, job["state"]
+                    context, user_id, result, thumbnail, job["state"], channel=job["upload_channel"]
                 )
                 if channel_result is None:
                     await _send_result_to_user(
@@ -1096,16 +1150,13 @@ async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         await _edit_status(context, job)
 
                     try:
-                        result, thumbnail = await pipeline.process_with_thumbnail(
-                            video_url, progress_callback=adl_progress,
-                            telegram_upload_callback=_telegram_callback(context, user_id, job),
-                        )
+                        result, thumbnail = await _process_selected(context, user_id, job, video_url, adl_progress)
                         if result.duplicate:
                             duplicates += 1
-                            outcome = "♻️ Duplicate found — existing FileNext link reused"
+                            outcome = "♻️ Duplicate found — existing delivery reused"
                         else:
                             uploaded += 1
-                            outcome = "✅ Uploaded to FileNext"
+                            outcome = "✅ Upload complete"
 
                         job["state"].update(
                             phase="crawling",
@@ -1116,6 +1167,9 @@ async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             filename=result.name,
                             last_error="",
                         )
+                        if not result.share_url:
+                            await _edit_status(context, job, force=True)
+                            continue
                         caption = (
                             f"<b>{outcome}</b>\\n\\n"
                             f"<b>File:</b> <code>{html.escape(result.name)}</code>\\n"
@@ -1124,7 +1178,7 @@ async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             f"🎲 ADL totals: {uploaded} uploaded • {duplicates} duplicates • {failed} failed"
                         )
                         channel_result = await _publish_upload_channel(
-                            context, user_id, result, thumbnail, adl_metadata
+                            context, user_id, result, thumbnail, adl_metadata, channel=job["upload_channel"]
                         )
                         if channel_result is None:
                             await _send_result_to_user(
@@ -1218,6 +1272,7 @@ async def post_init(application: Application):
         BotCommand("channel", "Show the saved upload channel"),
         BotCommand("removechannel", "Remove the saved upload channel"),
         BotCommand("telegram", "Enable or disable Telegram video upload"),
+        BotCommand("destination", "Select FileNext, Telegram or both"),
         BotCommand("start", "Start the bot"),
         BotCommand("help", "Show help and available features"),
         BotCommand("system", "Show CPU and RAM usage"),
@@ -1286,6 +1341,7 @@ def main():
     app.add_handler(CommandHandler("channel", channel_command))
     app.add_handler(CommandHandler("removechannel", removechannel_command))
     app.add_handler(CommandHandler("telegram", telegram_command))
+    app.add_handler(CommandHandler("destination", destination_command))
     app.add_handler(CallbackQueryHandler(refresh_system_stats, pattern="^system_refresh$"))
     app.add_handler(CallbackQueryHandler(refresh_status, pattern="^job_refresh$"))
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern="^job_cancel($|_all$|_user$)"))

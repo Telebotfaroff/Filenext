@@ -45,6 +45,23 @@ SCHEMA = (
     )
     """,
     "ALTER TABLE filenext_upload_channels ADD COLUMN IF NOT EXISTS telegram_upload_enabled BOOLEAN NOT NULL DEFAULT FALSE",
+    """
+    CREATE TABLE IF NOT EXISTS filenext_upload_destinations (
+        user_id BIGINT PRIMARY KEY,
+        destination TEXT NOT NULL CHECK (destination IN ('filenext', 'telegram', 'both'))
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS filenext_telegram_deliveries (
+        chat_id BIGINT NOT NULL,
+        canonical_url TEXT NOT NULL,
+        sha256 CHAR(64) NOT NULL,
+        title TEXT NOT NULL,
+        size_bytes BIGINT NOT NULL,
+        PRIMARY KEY (chat_id, canonical_url)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS filenext_telegram_delivery_hash_idx ON filenext_telegram_deliveries(chat_id, sha256)",
 )
 
 
@@ -209,6 +226,62 @@ class DuplicateStore:
                         last_seen_at = NOW()
                     """, canonical_url, host, source_page, title, int(row["id"]),
                 )
+
+    async def get_upload_destination(self, user_id: int) -> str:
+        pool = await self._get_pool()
+        if pool is None:
+            return "filenext"
+        async with pool.acquire() as connection:
+            value = await connection.fetchval(
+                "SELECT destination FROM filenext_upload_destinations WHERE user_id = $1", user_id
+            )
+            if value:
+                return value
+            # Preserve existing Telegram-on settings for old users.
+            enabled = await connection.fetchval(
+                "SELECT telegram_upload_enabled FROM filenext_upload_channels WHERE user_id = $1", user_id
+            )
+            return "both" if enabled else "filenext"
+
+    async def set_upload_destination(self, user_id: int, destination: str) -> None:
+        if destination not in {"filenext", "telegram", "both"}:
+            raise ValueError("Invalid upload destination")
+        pool = await self._get_pool()
+        if pool is None:
+            raise RuntimeError("DATABASE_URL is required to save upload destinations.")
+        async with pool.acquire() as connection:
+            await connection.execute(
+                """
+                INSERT INTO filenext_upload_destinations (user_id, destination) VALUES ($1, $2)
+                ON CONFLICT (user_id) DO UPDATE SET destination = EXCLUDED.destination
+                """, user_id, destination,
+            )
+
+    async def find_telegram_delivery(self, chat_id: int, canonical_url: str, sha256: str | None = None):
+        pool = await self._get_pool()
+        if pool is None:
+            return None
+        async with pool.acquire() as connection:
+            return await connection.fetchrow(
+                """
+                SELECT title, size_bytes, sha256 FROM filenext_telegram_deliveries
+                WHERE chat_id = $1 AND (canonical_url = $2 OR sha256 = $3)
+                LIMIT 1
+                """, chat_id, canonical_url, sha256,
+            )
+
+    async def save_telegram_delivery(self, chat_id: int, canonical_url: str, sha256: str, title: str, size: int):
+        pool = await self._get_pool()
+        if pool is None:
+            return
+        async with pool.acquire() as connection:
+            await connection.execute(
+                """
+                INSERT INTO filenext_telegram_deliveries (chat_id, canonical_url, sha256, title, size_bytes)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (chat_id, canonical_url) DO NOTHING
+                """, chat_id, canonical_url, sha256, title, size,
+            )
 
     async def set_upload_channel(self, user_id: int, channel_id: int, title: str, username: str | None = None) -> None:
         pool = await self._get_pool()

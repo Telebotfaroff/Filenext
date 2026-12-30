@@ -1,6 +1,6 @@
 # FileNext Downloader Bot
 
-A Python downloader pipeline with independent website adapters and FileNext chunked uploads. Telegram is only the control plane: the bot returns FileNext share links and never sends video files to Telegram.
+A Python downloader pipeline with independent website adapters and FileNext chunked uploads. Telegram acts as the control plane and can also receive video files through WZGram; choose FileNext only, Telegram only, or both.
 
 ## Current capabilities
 
@@ -47,7 +47,7 @@ The database stores source URLs, titles, file sizes, SHA-256 fingerprints and Fi
 
 ## VePorn collections
 
-Send a VePorn category or pornstar listing URL (for example `/category/babe` or `/pornstar/blake-blossom`). The bot extracts video-post links from the first listing page and immediately starts processing them. While those videos are downloading/uploading, a background task follows pagination and queues newly discovered post URLs. Duplicate posts are skipped. Each post is processed one at a time and its FileNext link is returned in Telegram. The scanner is bounded to 100 listing pages per request; a failed later page does not discard posts already found.
+Send a VePorn category or pornstar listing URL (for example `/category/babe` or `/pornstar/blake-blossom`). The bot extracts video-post links from the first listing page and immediately starts processing them. While those videos are downloading/uploading, a background task follows pagination and queues newly discovered post URLs. Duplicate posts are skipped. Each post is processed one at a time according to the selected upload destination. The scanner is bounded to 100 listing pages per request; a failed later page does not discard posts already found.
 
 ## Add another website
 
@@ -94,10 +94,10 @@ The upload benchmark workflow is separate and manually triggered; it is not run 
 
 ### Telegram live transfer notifications
 
-The bot maintains one compact status message per job with live crawling, download, and FileNext upload details. It displays the current filename, bytes transferred and total size, transfer speed, ETA, upload part counts/workers, and (for category/profile jobs) pages scanned, posts discovered, completed uploads, and failures. The status message refreshes automatically every 10 seconds and includes a **Refresh status** button for manual updates. Edits are throttled to avoid Telegram flood limits; videos themselves are still sent only to FileNext.
+The bot maintains one compact status message per job with live crawling, download, and selected upload details. It displays the current filename, bytes transferred and total size, transfer speed, ETA, upload part counts/workers, and (for category/profile jobs) pages scanned, posts discovered, completed uploads, and failures. The status message refreshes automatically every 10 seconds and includes a **Refresh status** button for manual updates. Edits are throttled to avoid Telegram flood limits; delivery follows the selected destination.
 
 ## Telegram upload channel
 
 Each Telegram user can configure one destination channel with `/setchannel @channelusername`, `/setchannel -100...`, or by forwarding a post from a private channel to the bot with `/setchannel`. The bot verifies that it can post before saving the channel. The setting is stored per Telegram user in the Neon table `filenext_upload_channels` and survives restarts.
 
-Use `/channel` to view the saved destination and `/removechannel` to disable channel publishing. Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`, restart the bot, configure the channel, then use `/telegram on` or the channel menu button to upload the actual video through WZGram/MTProto. WZGram uses the same `TELEGRAM_BOT_TOKEN` and stores its session under `WZGRAM_WORKDIR`. When Telegram video delivery is disabled, the existing FileNext thumbnail/link channel post remains active. The bot must be an administrator with permission to post in the destination channel. `DATABASE_URL` is required.
+Use /destination (or the **Upload destination** menu) to select **FileNext only**, **Telegram only**, or **both**. The choice is saved per user in Neon and applies to single, collection, and ADL transfers. Telegram uploads use WZGram with `API_ID` and `API_HASH` (or their `TELEGRAM_` aliases). A configured channel receives the selected deliveries; otherwise FileNext results return to the requesting chat and Telegram videos go to the user's private chat. Telegram-only mode does not upload to FileNext. Existing /telegram on selects both, and /telegram off selects FileNext only. Use /channel to view the saved channel and /removechannel to disconnect it. `DATABASE_URL` is required.

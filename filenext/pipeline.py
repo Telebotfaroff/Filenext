@@ -96,58 +96,64 @@ class MediaPipeline:
             log.warning("Could not validate or prepare source thumbnail", exc_info=True)
             return None
 
-    async def _process(self, url: str, *, with_thumbnail: bool, progress_callback: Callable[[dict], Awaitable[None]] | None = None, telegram_upload_callback=None):
+    async def _process(self, url: str, *, with_thumbnail: bool, progress_callback=None,
+                       telegram_upload_callback=None, destination: str = "filenext", telegram_chat_id: int | None = None):
+        if destination not in {"filenext", "telegram", "both"}:
+            raise ValueError("Invalid upload destination")
+        want_fn = destination in {"filenext", "both"}
+        want_tg = destination in {"telegram", "both"}
+        if want_tg and (telegram_upload_callback is None or telegram_chat_id is None):
+            raise RuntimeError("Telegram uploader is not available.")
         canonical_url = canonicalize_source_url(url)
-        if self.duplicates.configured:
-            known_source = await self.duplicates.find_by_source(canonical_url)
-            if known_source:
-                log.info("Duplicate source skipped before download: %s", canonical_url)
-                return replace(known_source.result, duplicate=True), None
+        use_db = self.duplicates.configured
+        known_fn = await self.duplicates.find_by_source(canonical_url) if use_db and want_fn else None
+        known_tg = await self.duplicates.find_telegram_delivery(telegram_chat_id, canonical_url) if use_db and want_tg else None
+        if (not want_fn or known_fn) and (not want_tg or known_tg):
+            result = known_fn.result if known_fn else UploadResult("", "", known_tg["title"], known_tg["size_bytes"])
+            return replace(result, duplicate=True), None
 
         media = await self.registry.extract(url)
-        if progress_callback:
-            await progress_callback({"phase":"download", "filename":safe_filename(media.title), "media_title":media.title, "duration":media.duration, "source_page":media.source_page})
-        self.temp_dir.mkdir(parents=True, exist_ok=True)
         filename = safe_filename(media.title)
+        if progress_callback:
+            await progress_callback({"phase": "download", "filename": filename, "media_title": media.title,
+                                     "duration": getattr(media, "duration", None), "source_page": getattr(media, "source_page", url)})
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
         path = self.temp_dir / f"{uuid.uuid4().hex}_{filename}"
         await download_to_file(media, path, progress_callback=progress_callback)
+        size = path.stat().st_size
+        sha256 = await __import__("asyncio").to_thread(sha256_file, path) if use_db else None
+        if use_db and want_fn and not known_fn:
+            known_fn = await self.duplicates.find_by_hash(sha256)
+            if known_fn:
+                await self.duplicates.link_source(canonical_url, media.source_page, media.title, known_fn.media_id)
+        if use_db and want_tg and not known_tg:
+            known_tg = await self.duplicates.find_telegram_delivery(telegram_chat_id, canonical_url, sha256)
+            if known_tg:
+                await self.duplicates.save_telegram_delivery(telegram_chat_id, canonical_url, sha256, media.title, size)
 
-        if self.duplicates.configured:
-            sha256 = await __import__("asyncio").to_thread(sha256_file, path)
-            known_content = await self.duplicates.find_by_hash(sha256)
-            if known_content:
-                await self.duplicates.link_source(
-                    canonical_url, media.source_page, media.title, known_content.media_id,
-                )
-                if self.delete_after_upload:
-                    path.unlink(missing_ok=True)
-                thumbnail = await self._fetch_thumbnail(media.thumbnail_url) if with_thumbnail else None
-                log.info("Exact-content duplicate skipped after SHA-256 match: %s", media.title)
-                return replace(known_content.result, duplicate=True), thumbnail
-
-        result = await self.uploader.upload(path, name=filename, progress_callback=progress_callback)
+        uploaded = False
+        result = known_fn.result if known_fn else UploadResult("", "", filename, size)
+        if want_fn and not known_fn:
+            result = await self.uploader.upload(path, name=filename, progress_callback=progress_callback)
+            uploaded = True
+            if use_db:
+                try:
+                    await self.duplicates.save_uploaded(canonical_url, media.source_page, media.title, sha256, result)
+                except Exception:
+                    log.exception("FileNext upload succeeded but duplicate record could not be saved.")
         thumbnail = await self._fetch_thumbnail(media.thumbnail_url) if with_thumbnail else None
-        if telegram_upload_callback:
-            try:
-                await telegram_upload_callback(path, media, result, thumbnail)
-            except Exception:
-                # FileNext already confirmed the upload. Telegram delivery is
-                # best-effort, so the FileNext result remains successful and
-                # cleanup can proceed normally.
-                log.exception("Telegram video delivery failed: %s", path)
-        if self.duplicates.configured:
-            try:
-                await self.duplicates.save_uploaded(
-                    canonical_url, media.source_page, media.title, sha256, result,
-                )
-            except Exception:
-                log.exception("Upload succeeded but duplicate record could not be saved to Neon.")
-
-        # Delete only after FileNext confirms success; retain failed uploads for recovery.
+        if want_tg and not known_tg:
+            # Do not silently mark a failed Telegram delivery as complete.
+            await telegram_upload_callback(path, media, result, thumbnail)
+            uploaded = True
+            if use_db:
+                try:
+                    await self.duplicates.save_telegram_delivery(telegram_chat_id, canonical_url, sha256, media.title, size)
+                except Exception:
+                    log.exception("Telegram upload succeeded but duplicate record could not be saved.")
         if self.delete_after_upload:
             path.unlink(missing_ok=True)
-
-        return result, thumbnail
+        return replace(result, duplicate=not uploaded), thumbnail
 
     async def iter_collection_pages(self, url: str):
         extractor = self.registry.resolve(url)
@@ -157,10 +163,10 @@ class MediaPipeline:
         async for page_number, video_urls in iterator(url):
             yield page_number, video_urls
 
-    async def process(self, url: str, *, progress_callback=None, telegram_upload_callback=None) -> UploadResult:
-        result, _ = await self._process(url, with_thumbnail=False, progress_callback=progress_callback, telegram_upload_callback=telegram_upload_callback)
+    async def process(self, url: str, *, progress_callback=None, telegram_upload_callback=None, destination="filenext", telegram_chat_id=None) -> UploadResult:
+        result, _ = await self._process(url, with_thumbnail=False, progress_callback=progress_callback, telegram_upload_callback=telegram_upload_callback, destination=destination, telegram_chat_id=telegram_chat_id)
         return result
 
-    async def process_with_thumbnail(self, url: str, *, progress_callback=None, telegram_upload_callback=None) -> tuple[UploadResult, bytes | None]:
+    async def process_with_thumbnail(self, url: str, *, progress_callback=None, telegram_upload_callback=None, destination="filenext", telegram_chat_id=None) -> tuple[UploadResult, bytes | None]:
         """Process media and return an optional bounded image for Telegram preview."""
-        return await self._process(url, with_thumbnail=True, progress_callback=progress_callback, telegram_upload_callback=telegram_upload_callback)
+        return await self._process(url, with_thumbnail=True, progress_callback=progress_callback, telegram_upload_callback=telegram_upload_callback, destination=destination, telegram_chat_id=telegram_chat_id)
