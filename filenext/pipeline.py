@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import re
 import uuid
+from io import BytesIO
+
+from PIL import Image, ImageOps
 import logging
 from dataclasses import replace
 from pathlib import Path
@@ -17,7 +20,8 @@ from filenext.duplicate_store import DuplicateStore, canonicalize_source_url, sh
 
 log = logging.getLogger(__name__)
 
-THUMBNAIL_MAX_BYTES = 8 * 1024 * 1024
+THUMBNAIL_MAX_BYTES = 9 * 1024 * 1024
+TELEGRAM_THUMBNAIL_MAX_SIDE = 2560
 
 
 def safe_filename(title: str) -> str:
@@ -64,7 +68,30 @@ class MediaPipeline:
                         if len(data) + len(block) > THUMBNAIL_MAX_BYTES:
                             return None
                         data.extend(block)
-                    return bytes(data) if data else None
+                    if not data:
+                        return None
+
+                    # Validate the image and retain its native resolution whenever
+                    # possible. Telegram will generate its own display sizes.
+                    with Image.open(BytesIO(data)) as source:
+                        source.load()
+                        image = ImageOps.exif_transpose(source)
+                        if image.width < 320 or image.height < 180:
+                            log.warning("Skipping low-resolution thumbnail (%sx%s)", image.width, image.height)
+                            return None
+
+                        image_format = (source.format or "").upper()
+                        if image_format in {"JPEG", "PNG"} and len(data) <= THUMBNAIL_MAX_BYTES:
+                            return bytes(data)
+
+                        # Telegram photo posts work most reliably with JPEG/PNG.
+                        # Convert WebP/AVIF and other formats at high quality.
+                        image = image.convert("RGB")
+                        if max(image.size) > TELEGRAM_THUMBNAIL_MAX_SIDE:
+                            image.thumbnail((TELEGRAM_THUMBNAIL_MAX_SIDE, TELEGRAM_THUMBNAIL_MAX_SIDE), Image.Resampling.LANCZOS)
+                        output = BytesIO()
+                        image.save(output, format="JPEG", quality=94, subsampling=0, optimize=True)
+                        return output.getvalue() if output.tell() <= THUMBNAIL_MAX_BYTES else None
         except (httpx.HTTPError, ValueError):
             return None
 
