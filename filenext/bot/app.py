@@ -408,10 +408,12 @@ async def setchannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     message = update.message
     chat = None
-    if message.forward_from_chat:
-        chat = message.forward_from_chat
-    elif getattr(message, "forward_origin", None) and getattr(message.forward_origin, "chat", None):
-        chat = message.forward_origin.chat
+    # python-telegram-bot v20+ exposes forwarded channel metadata via forward_origin.
+    # The legacy forward_from_chat attribute no longer exists in v22.
+    forward_origin = getattr(message, "forward_origin", None)
+    forwarded_chat = getattr(forward_origin, "chat", None)
+    if forwarded_chat is not None:
+        chat = forwarded_chat
     elif context.args and len(context.args) == 1:
         target = context.args[0].strip()
         try:
