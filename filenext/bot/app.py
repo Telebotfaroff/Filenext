@@ -495,20 +495,120 @@ async def removechannel_command(update: Update, context: ContextTypes.DEFAULT_TY
     await update.message.reply_text("✅ Upload channel removed." if removed else "No upload channel was configured.")
 
 
+def _main_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬇️ Download video", callback_data="menu:download"),
+         InlineKeyboardButton("🕷 Collection", callback_data="menu:collection")],
+        [InlineKeyboardButton("🎲 Random upload (ADL)", callback_data="menu:adl"),
+         InlineKeyboardButton("📋 Live jobs", callback_data="menu:jobs")],
+        [InlineKeyboardButton("🖥 System monitor", callback_data="menu:system"),
+         InlineKeyboardButton("📢 Upload channel", callback_data="menu:channel")],
+        [InlineKeyboardButton("⚙️ Settings & controls", callback_data="menu:settings"),
+         InlineKeyboardButton("❔ Help", callback_data="menu:help")],
+    ])
+
+
+def _back_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")]])
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Send a video URL, VePorn category URL, or pornstar page URL. I will download it "
-        "and return a FileNext share link. Videos are never uploaded to Telegram."
+        "<b>⚡ FILENEXT CONTROL CENTER</b>\n"
+        "<code>━━━━━━━━━━━━━━━━━━━━</code>\n"
+        "Welcome! Choose an action below.\n\n"
+        "📥 Send any supported video or collection URL to start processing.\n"
+        "☁️ Files are uploaded to FileNext; Telegram is used for controls and previews.",
+        parse_mode="HTML", reply_markup=_main_menu_keyboard(),
     )
+
+
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    await _answer_callback_safely(query)
+    action = query.data.split(":", 1)[1]
+    user_id = query.from_user.id
+    if action == "home":
+        text = "<b>⚡ FILENEXT CONTROL CENTER</b>\n<code>━━━━━━━━━━━━━━━━━━━━</code>\nChoose an action below."
+        markup = _main_menu_keyboard()
+    elif action == "download":
+        text = "<b>⬇️ DOWNLOAD VIDEO</b>\n\nSend a direct video URL or a supported video-page URL in this chat. I’ll show live download and upload progress here."
+        markup = _back_keyboard()
+    elif action == "collection":
+        text = "<b>🕷 COLLECTION MODE</b>\n\nSend a VePorn category or pornstar page URL. I’ll scan it first, show the number of videos found, then let you choose <b>Download all</b> or a custom count."
+        markup = _back_keyboard()
+    elif action == "adl":
+        task = context.application.bot_data.get("adl_tasks", {}).get(user_id)
+        running = bool(task and not task.done())
+        text = ("<b>🎲 RANDOM UPLOAD LOOP</b>\n\n<badge>" if False else "")
+        text = ("<b>🎲 RANDOM UPLOAD LOOP</b>\n\n🟢 ADL is currently running." if running else
+                "<b>🎲 RANDOM UPLOAD LOOP</b>\n\n⚪ ADL is stopped.\n\nADL randomly selects videos from the single VePorn /videos feed page and uploads one at a time.\n\nUse /adl to start it.")
+        rows = [[InlineKeyboardButton("🛑 Stop ADL", callback_data="menu:stopadl")]] if running else []
+        rows.append([InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")])
+        markup = InlineKeyboardMarkup(rows)
+    elif action == "stopadl":
+        task = context.application.bot_data.get("adl_tasks", {}).get(user_id)
+        if task and not task.done():
+            task.cancel()
+            text = "<b>🛑 ADL stop requested.</b> The current operation is being cancelled."
+        else:
+            text = "ADL is not running."
+        markup = _back_keyboard()
+    elif action == "jobs":
+        jobs = context.application.bot_data.get("active_statuses", {})
+        active = [j for j in jobs.values() if j.get("owner_id") == user_id and not j.get("finished")]
+        text = "<b>📋 LIVE JOBS</b>\n\n" + (f"🟢 You have <b>{len(active)}</b> active transfer(s)." if active else "No active transfers right now.")
+        rows = []
+        if active:
+            rows.append([InlineKeyboardButton("🛑 Cancel my jobs", callback_data="menu:cancelmine")])
+        rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="menu:jobs"), InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")])
+        markup = InlineKeyboardMarkup(rows)
+    elif action == "cancelmine":
+        count = await _cancel_tasks(user_id)
+        text = f"🛑 Cancellation requested for {count} process(es)." if count else "No active processes."
+        markup = _back_keyboard()
+    elif action == "system":
+        stats = await _collect_system_stats()
+        await query.edit_message_text(_render_system_stats(stats), parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Refresh", callback_data="system_refresh")],
+            [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")],
+        ]))
+        return
+    elif action == "channel":
+        if not pipeline or not pipeline.duplicates.configured:
+            text = "<b>📢 UPLOAD CHANNEL</b>\n\nDatabase is not configured, so saved channel settings are unavailable."
+        else:
+            channel = await pipeline.duplicates.get_upload_channel(user_id)
+            if channel:
+                label = f"@{channel.get('channel_username')}" if channel.get("channel_username") else str(channel["channel_id"])
+                text = f"<b>📢 UPLOAD CHANNEL</b>\n\n🟢 <b>{html.escape(channel['channel_title'])}</b>\n<code>{html.escape(label)}</code>"
+            else:
+                text = "<b>📢 UPLOAD CHANNEL</b>\n\n⚪ No channel configured. Add the bot as a channel admin, then use /setchannel @username or forward a channel post with /setchannel."
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🗑 Remove channel", callback_data="menu:removechannel")],
+            [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")],
+        ])
+    elif action == "removechannel":
+        removed = bool(pipeline and pipeline.duplicates.configured and await pipeline.duplicates.remove_upload_channel(user_id))
+        text = "✅ Upload channel removed." if removed else "No saved upload channel was found."
+        markup = _back_keyboard()
+    elif action == "settings":
+        text = "<b>⚙️ SETTINGS & CONTROLS</b>\n\n/setram MB — configure RAM protection\n/setchannel — connect a channel\n/removechannel — disconnect channel\n/cancel — cancel your processes\n/cancelall — cancel all users’ processes"
+        markup = _back_keyboard()
+    elif action == "help":
+        text = "<b>❔ HELP</b>\n\n• Send a video URL for a single upload.\n• Send a category/pornstar URL to scan a collection.\n• Use ADL for continuous random uploads.\n• Open Live jobs to cancel your active work.\n• System monitor shows CPU, RAM and RAM guard status."
+        markup = _back_keyboard()
+    else:
+        text, markup = "Unknown menu action.", _back_keyboard()
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Commands:\n/start — introduction\n/help — help\n/system — CPU & RAM usage\n/stats — system stats\n/setram MB — set RAM safety limit (0 disables)\n"
-        "/cancel — cancel your job\n/cancelall — cancel all jobs\n/adl — random upload loop\n/stopadl — stop random upload loop\n"
-        "/setchannel — set upload channel\n/channel — show upload channel\n/removechannel — remove upload channel\n\n"
-        "Send a video URL, direct video URL, VePorn category, or pornstar page to start a job. "
-        "The live status shows crawl, download, and FileNext upload progress."
+        "<b>FileNext Help</b>\nSend a video URL to upload it, or a collection URL to scan and choose videos. Use the buttons in /start for navigation and controls.",
+        parse_mode="HTML", reply_markup=_main_menu_keyboard(),
     )
 
 
@@ -1004,6 +1104,7 @@ def main():
            .get_updates_request(polling_request)
            .post_init(post_init).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["system", "stats"], system_command))
     app.add_handler(CommandHandler("setram", setram_command))
