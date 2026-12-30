@@ -19,9 +19,11 @@ from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQu
 from filenext.pipeline import MediaPipeline
 from filenext.extractors.veporn import VePornExtractor
 from filenext.ram_guard import RamGuard
+from filenext.uploaders.telegram import TelegramUploader
 
 log = logging.getLogger(__name__)
 pipeline: MediaPipeline | None = None
+telegram_uploader: TelegramUploader | None = None
 ram_guard = RamGuard()
 user_locks: dict[int, asyncio.Lock] = {}
 active_processes: dict[int, set[asyncio.Task]] = {}
@@ -101,6 +103,7 @@ def _render(job: dict) -> str:
         "download": "⬇️ DOWNLOADING",
         "download_done": "📦 DOWNLOAD READY",
         "upload": "☁️ UPLOADING TO FILENEXT",
+        "telegram_upload": "📤 UPLOADING TO TELEGRAM",
         "finished": "🎉 COMPLETED",
         "failed": "⚠️ FAILED",
         "cancelled": "🛑 CANCELLED",
@@ -146,12 +149,12 @@ def _render(job: dict) -> str:
             f"├ 🚀 Speed: <b>{_fmt_size(state.get('speed'))}/s</b>",
             f"└ ⏱️ Time left: <b>{_fmt_time(state.get('eta'))}</b>",
         ]
-    elif phase == "upload":
+    elif phase in {"upload", "telegram_upload"}:
         done, total = int(state.get("bytes_done", 0)), int(state.get("bytes_total", 0))
         pct = min(100.0, done / total * 100) if total else 0.0
         lines += [
             "",
-            "<b>☁️ FILENEXT UPLOAD</b>",
+            f"<b>{'📤 TELEGRAM UPLOAD' if phase == 'telegram_upload' else '☁️ FILENEXT UPLOAD'}</b>",
             f"<code>{_bar(done, total, 10)}</code>  <b>{pct:.1f}%</b>",
             f"├ 📤 Sent: <b>{_fmt_size(done)} / {_fmt_size(total)}</b>",
             f"├ 🚀 Speed: <b>{_fmt_size(state.get('speed'))}/s</b>",
@@ -524,6 +527,57 @@ async def removechannel_command(update: Update, context: ContextTypes.DEFAULT_TY
     await update.message.reply_text("✅ Upload channel removed." if removed else "No upload channel was configured.")
 
 
+async def telegram_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Enable or disable actual WZGram video delivery to the saved channel."""
+    if not pipeline or not pipeline.duplicates.configured:
+        await update.message.reply_text("DATABASE_URL is required for Telegram upload settings.")
+        return
+    channel = await pipeline.duplicates.get_upload_channel(update.effective_user.id)
+    if not channel:
+        await update.message.reply_text("Set an upload channel first with /setchannel.")
+        return
+    value = (context.args[0].lower() if context.args else "status")
+    if value in {"on", "enable", "enabled"}:
+        await pipeline.duplicates.set_telegram_upload(update.effective_user.id, True)
+        await update.message.reply_text("✅ WZGram Telegram video upload enabled for the saved channel.")
+    elif value in {"off", "disable", "disabled"}:
+        await pipeline.duplicates.set_telegram_upload(update.effective_user.id, False)
+        await update.message.reply_text("⏸ WZGram Telegram video upload disabled.")
+    elif value in {"status", "show"}:
+        state = "ON" if channel.get("telegram_upload_enabled") else "OFF"
+        await update.message.reply_text(f"📤 Telegram video upload: <b>{state}</b>", parse_mode="HTML")
+    else:
+        await update.message.reply_text("Usage: /telegram on, /telegram off, or /telegram status")
+
+
+def _telegram_callback(context, user_id: int, job: dict):
+    async def deliver(path, media, result, thumbnail):
+        if not telegram_uploader or not telegram_uploader.started or not pipeline or not pipeline.duplicates.configured:
+            return
+        channel = await pipeline.duplicates.get_upload_channel(user_id)
+        if not channel or not channel.get("telegram_upload_enabled"):
+            return
+        duration = _fmt_duration(media.duration)
+        caption = (
+            '<a href="https://t.me/lokidevx">☁️ DEVX</a> · <b>TELEGRAM VIDEO</b>\n\n'
+            f'🎬 <b>{html.escape(str(media.title))}</b>'
+            + (f'\n⏱ {html.escape(duration)}' if duration else '')
+            + f'\n\n🔗 {html.escape(result.share_url)}'
+        )
+        def progress(current: int, total: int):
+            job["state"].update(
+                phase="telegram_upload", bytes_done=current, bytes_total=total,
+                speed=0, eta=None, message="Uploading video to Telegram…",
+            )
+        await telegram_uploader.send_video(
+            int(channel["channel_id"]), path, caption=caption,
+            thumb=thumbnail, duration=int(float(media.duration)) if str(media.duration or "").isdigit() else None,
+            progress=progress,
+        )
+        job["state"].update(phase="upload", message="Telegram video uploaded to the channel.")
+    return deliver
+
+
 def _main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("⬇️ Download video", callback_data="menu:download"),
@@ -612,13 +666,28 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             channel = await pipeline.duplicates.get_upload_channel(user_id)
             if channel:
                 label = f"@{channel.get('channel_username')}" if channel.get("channel_username") else str(channel["channel_id"])
-                text = f"<b>📢 UPLOAD CHANNEL</b>\n\n🟢 <b>{html.escape(channel['channel_title'])}</b>\n<code>{html.escape(label)}</code>"
+                telegram_state = "ON" if channel.get("telegram_upload_enabled") else "OFF"
+                text = f"<b>📢 UPLOAD CHANNEL</b>\n\n🟢 <b>{html.escape(channel['channel_title'])}</b>\n<code>{html.escape(label)}</code>\n\n📤 Telegram video upload: <b>{telegram_state}</b>"
             else:
                 text = "<b>📢 UPLOAD CHANNEL</b>\n\n⚪ No channel configured. Add the bot as a channel admin, then use /setchannel @username or forward a channel post with /setchannel."
         markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📤 Enable Telegram video", callback_data="menu:telegram_on"),
+             InlineKeyboardButton("⏸ Disable Telegram video", callback_data="menu:telegram_off")],
             [InlineKeyboardButton("🗑 Remove channel", callback_data="menu:removechannel")],
             [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")],
         ])
+    elif action in {"telegram_on", "telegram_off"}:
+        enabled = action == "telegram_on"
+        if not pipeline or not pipeline.duplicates.configured:
+            text = "DATABASE_URL is required for Telegram upload settings."
+        else:
+            channel = await pipeline.duplicates.get_upload_channel(user_id)
+            if not channel:
+                text = "Set an upload channel first with /setchannel."
+            else:
+                await pipeline.duplicates.set_telegram_upload(user_id, enabled)
+                text = "✅ Telegram video upload enabled." if enabled else "⏸ Telegram video upload disabled."
+        markup = _back_keyboard()
     elif action == "removechannel":
         removed = bool(pipeline and pipeline.duplicates.configured and await pipeline.duplicates.remove_upload_channel(user_id))
         text = "✅ Upload channel removed." if removed else "No saved upload channel was found."
@@ -705,7 +774,10 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                         if ram_guard.paused:
                             state.update(phase="paused_ram", message="RAM limit reached; waiting for memory to fall below 80%.")
                         await ram_guard.wait_until_allowed()
-                        result, thumbnail = await pipeline.process_with_thumbnail(video_url, progress_callback=progress)
+                        result, thumbnail = await pipeline.process_with_thumbnail(
+                            video_url, progress_callback=progress,
+                            telegram_upload_callback=_telegram_callback(context, user_id, job),
+                        )
                         if result.duplicate:
                             state["duplicates"] = state.get("duplicates", 0) + 1
                             state.update(phase="crawling", message=f"Duplicate skipped {index} of {len(urls)}")
@@ -902,7 +974,10 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await ram_guard.wait_until_allowed()
                 job["state"].update(phase="extracting", message="Extracting metadata…")
                 await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
-                result, thumbnail = await pipeline.process_with_thumbnail(url, progress_callback=progress)
+                result, thumbnail = await pipeline.process_with_thumbnail(
+                    url, progress_callback=progress,
+                    telegram_upload_callback=_telegram_callback(context, user_id, job),
+                )
                 job["state"].update(
                     phase="finished",
                     message="Duplicate detected — existing FileNext upload reused" if result.duplicate else "Upload complete",
@@ -1022,7 +1097,8 @@ async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
                     try:
                         result, thumbnail = await pipeline.process_with_thumbnail(
-                            video_url, progress_callback=adl_progress
+                            video_url, progress_callback=adl_progress,
+                            telegram_upload_callback=_telegram_callback(context, user_id, job),
                         )
                         if result.duplicate:
                             duplicates += 1
@@ -1132,10 +1208,16 @@ async def post_init(application: Application):
             await pipeline.start()
         except Exception:
             log.exception("Could not initialize Neon duplicate registry; configured DB requests will retry on demand.")
+    if telegram_uploader:
+        try:
+            await telegram_uploader.start()
+        except Exception:
+            log.exception("WZGram Telegram uploader could not start; Telegram video delivery is disabled.")
     await application.bot.set_my_commands([
         BotCommand("setchannel", "Set the FileNext upload channel"),
         BotCommand("channel", "Show the saved upload channel"),
         BotCommand("removechannel", "Remove the saved upload channel"),
+        BotCommand("telegram", "Enable or disable Telegram video upload"),
         BotCommand("start", "Start the bot"),
         BotCommand("help", "Show help and available features"),
         BotCommand("system", "Show CPU and RAM usage"),
@@ -1150,12 +1232,14 @@ async def post_init(application: Application):
 
 
 async def post_shutdown(application: Application):
+    if telegram_uploader:
+        await telegram_uploader.stop()
     if pipeline:
         await pipeline.close()
 
 
 def main():
-    global pipeline
+    global pipeline, telegram_uploader
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     key = os.environ.get("FILENEXT_API_KEY", "")
     if not token or not key:
@@ -1167,6 +1251,18 @@ def main():
         delete_after_upload=delete_after_upload,
         database_url=os.environ.get("DATABASE_URL"),
     )
+    api_id = os.environ.get("TELEGRAM_API_ID") or os.environ.get("API_ID")
+    api_hash = os.environ.get("TELEGRAM_API_HASH") or os.environ.get("API_HASH")
+    if api_id and api_hash:
+        try:
+            telegram_uploader = TelegramUploader(
+                api_id, api_hash, token,
+                workdir=os.environ.get("WZGRAM_WORKDIR", "storage/wzgram"),
+            )
+        except ValueError:
+            log.exception("Invalid WZGram configuration; Telegram video delivery is disabled.")
+    else:
+        log.info("TELEGRAM_API_ID/API_ID and TELEGRAM_API_HASH/API_HASH are not set; WZGram video delivery is disabled.")
     # Telegram API calls can be slow on mobile/Colab networks. Use explicit
     # timeouts for normal requests and long polling, rather than PTB's short defaults.
     telegram_request = HTTPXRequest(
@@ -1189,6 +1285,7 @@ def main():
     app.add_handler(CommandHandler("setchannel", setchannel_command))
     app.add_handler(CommandHandler("channel", channel_command))
     app.add_handler(CommandHandler("removechannel", removechannel_command))
+    app.add_handler(CommandHandler("telegram", telegram_command))
     app.add_handler(CallbackQueryHandler(refresh_system_stats, pattern="^system_refresh$"))
     app.add_handler(CallbackQueryHandler(refresh_status, pattern="^job_refresh$"))
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern="^job_cancel($|_all$|_user$)"))
