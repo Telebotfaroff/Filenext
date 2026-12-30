@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 import uuid
+import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -11,6 +13,9 @@ import httpx
 from filenext.extractors import build_registry
 from filenext.uploaders import FileNextUploader, UploadResult
 from filenext.downloader import download_to_file
+from filenext.duplicate_store import DuplicateStore, canonicalize_source_url, sha256_file
+
+log = logging.getLogger(__name__)
 
 THUMBNAIL_MAX_BYTES = 8 * 1024 * 1024
 
@@ -24,11 +29,21 @@ def safe_filename(title: str) -> str:
 
 
 class MediaPipeline:
-    def __init__(self, api_key: str, *, temp_dir: str = "storage/tmp", workers: int = 4, delete_after_upload: bool = True):
+    def __init__(self, api_key: str, *, temp_dir: str = "storage/tmp", workers: int = 4, delete_after_upload: bool = True, database_url: str | None = None):
         self.registry = build_registry()
         self.uploader = FileNextUploader(api_key, workers=workers)
         self.temp_dir = Path(temp_dir)
         self.delete_after_upload = delete_after_upload
+        self.duplicates = DuplicateStore(database_url)
+
+    async def start(self) -> None:
+        if await self.duplicates.connect():
+            log.info("Neon duplicate registry connected and schema is ready.")
+        else:
+            log.info("DATABASE_URL is not configured; persistent duplicate detection is disabled.")
+
+    async def close(self) -> None:
+        await self.duplicates.close()
 
     async def _fetch_thumbnail(self, url: str | None) -> bytes | None:
         if not url:
@@ -54,6 +69,13 @@ class MediaPipeline:
             return None
 
     async def _process(self, url: str, *, with_thumbnail: bool, progress_callback: Callable[[dict], Awaitable[None]] | None = None):
+        canonical_url = canonicalize_source_url(url)
+        if self.duplicates.configured:
+            known_source = await self.duplicates.find_by_source(canonical_url)
+            if known_source:
+                log.info("Duplicate source skipped before download: %s", canonical_url)
+                return replace(known_source.result, duplicate=True), None
+
         media = await self.registry.extract(url)
         if progress_callback:
             await progress_callback({"phase":"download", "filename":safe_filename(media.title), "source_page":media.source_page})
@@ -61,7 +83,28 @@ class MediaPipeline:
         filename = safe_filename(media.title)
         path = self.temp_dir / f"{uuid.uuid4().hex}_{filename}"
         await download_to_file(media, path, progress_callback=progress_callback)
+
+        if self.duplicates.configured:
+            sha256 = await __import__("asyncio").to_thread(sha256_file, path)
+            known_content = await self.duplicates.find_by_hash(sha256)
+            if known_content:
+                await self.duplicates.link_source(
+                    canonical_url, media.source_page, media.title, known_content.media_id,
+                )
+                if self.delete_after_upload:
+                    path.unlink(missing_ok=True)
+                thumbnail = await self._fetch_thumbnail(media.thumbnail_url) if with_thumbnail else None
+                log.info("Exact-content duplicate skipped after SHA-256 match: %s", media.title)
+                return replace(known_content.result, duplicate=True), thumbnail
+
         result = await self.uploader.upload(path, name=filename, progress_callback=progress_callback)
+        if self.duplicates.configured:
+            try:
+                await self.duplicates.save_uploaded(
+                    canonical_url, media.source_page, media.title, sha256, result,
+                )
+            except Exception:
+                log.exception("Upload succeeded but duplicate record could not be saved to Neon.")
 
         # Delete only after FileNext confirms success; retain failed uploads for recovery.
         if self.delete_after_upload:

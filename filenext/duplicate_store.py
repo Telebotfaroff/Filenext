@@ -1,0 +1,205 @@
+"""Neon-backed duplicate registry for source aliases and exact video hashes."""
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+from filenext.uploaders.filenext import UploadResult
+
+SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS filenext_media_files (
+        id BIGSERIAL PRIMARY KEY,
+        sha256 CHAR(64) NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
+        file_id TEXT NOT NULL,
+        share_url TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS filenext_media_sources (
+        id BIGSERIAL PRIMARY KEY,
+        canonical_url TEXT NOT NULL UNIQUE,
+        source_host TEXT NOT NULL,
+        source_page TEXT NOT NULL,
+        source_title TEXT NOT NULL,
+        media_id BIGINT NOT NULL REFERENCES filenext_media_files(id) ON DELETE CASCADE,
+        first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS filenext_media_sources_media_id_idx ON filenext_media_sources(media_id)",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DuplicateRecord:
+    media_id: int
+    result: UploadResult
+
+
+def canonicalize_source_url(url: str) -> str:
+    """Normalize a source URL while ignoring fragments and query parameters."""
+    parts = urlsplit(url.strip())
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError("A valid HTTP(S) source URL is required.")
+    host = parts.hostname.lower().removeprefix("www.")
+    port = parts.port
+    netloc = host if not port or (scheme, port) in {("http", 80), ("https", 443)} else f"{host}:{port}"
+    path = parts.path.rstrip("/") or "/"
+    return urlunsplit(("https", netloc, path, "", ""))
+
+
+def sha256_file(path: str | Path, *, chunk_size: int = 4 * 1024 * 1024) -> str:
+    """Hash a file in bounded chunks without loading the whole video into memory."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class DuplicateStore:
+    """Async Neon registry. No DATABASE_URL means duplicate detection stays disabled."""
+
+    def __init__(self, database_url: str | None):
+        self.database_url = (database_url or "").strip()
+        self._pool = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.database_url)
+
+    async def connect(self) -> bool:
+        if not self.configured:
+            return False
+        if self._pool is None:
+            import asyncpg
+            self._pool = await asyncpg.create_pool(
+                dsn=self.database_url, min_size=1, max_size=4, command_timeout=20,
+            )
+        try:
+            async with self._pool.acquire() as connection:
+                for statement in SCHEMA:
+                    await connection.execute(statement)
+        except Exception:
+            await self._pool.close()
+            self._pool = None
+            raise
+        return True
+
+    async def _get_pool(self):
+        if not self.configured:
+            return None
+        if self._pool is None:
+            await self.connect()
+        return self._pool
+
+    @staticmethod
+    def _record(row) -> DuplicateRecord | None:
+        if not row:
+            return None
+        return DuplicateRecord(
+            media_id=int(row["media_id"]),
+            result=UploadResult(
+                file_id=str(row["file_id"]),
+                share_url=str(row["share_url"]),
+                name=str(row["title"]),
+                size=int(row["size_bytes"]),
+            ),
+        )
+
+    async def find_by_source(self, canonical_url: str) -> DuplicateRecord | None:
+        pool = await self._get_pool()
+        if pool is None:
+            return None
+        async with pool.acquire() as connection:
+            row = await connection.fetchrow(
+                """
+                SELECT f.id AS media_id, f.file_id, f.share_url, f.title, f.size_bytes
+                FROM filenext_media_sources s
+                JOIN filenext_media_files f ON f.id = s.media_id
+                WHERE s.canonical_url = $1
+                """, canonical_url,
+            )
+        return self._record(row)
+
+    async def find_by_hash(self, sha256: str) -> DuplicateRecord | None:
+        pool = await self._get_pool()
+        if pool is None:
+            return None
+        async with pool.acquire() as connection:
+            row = await connection.fetchrow(
+                """
+                SELECT id AS media_id, file_id, share_url, title, size_bytes
+                FROM filenext_media_files WHERE sha256 = $1
+                """, sha256,
+            )
+        return self._record(row)
+
+    async def link_source(self, canonical_url: str, source_page: str, title: str, media_id: int) -> None:
+        pool = await self._get_pool()
+        if pool is None:
+            return
+        host = urlsplit(source_page).hostname or "unknown"
+        async with pool.acquire() as connection:
+            await connection.execute(
+                """
+                INSERT INTO filenext_media_sources
+                    (canonical_url, source_host, source_page, source_title, media_id)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (canonical_url) DO UPDATE SET
+                    source_host = EXCLUDED.source_host,
+                    source_page = EXCLUDED.source_page,
+                    source_title = EXCLUDED.source_title,
+                    media_id = EXCLUDED.media_id,
+                    last_seen_at = NOW()
+                """, canonical_url, host, source_page, title, media_id,
+            )
+
+    async def save_uploaded(
+        self, canonical_url: str, source_page: str, title: str,
+        sha256: str, result: UploadResult,
+    ) -> None:
+        pool = await self._get_pool()
+        if pool is None:
+            return
+        host = urlsplit(source_page).hostname or "unknown"
+        async with pool.acquire() as connection:
+            async with connection.transaction():
+                row = await connection.fetchrow(
+                    """
+                    INSERT INTO filenext_media_files
+                        (sha256, title, size_bytes, file_id, share_url)
+                    VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT (sha256) DO UPDATE SET updated_at = NOW()
+                    RETURNING id
+                    """, sha256, result.name, result.size, result.file_id, result.share_url,
+                )
+                await connection.execute(
+                    """
+                    INSERT INTO filenext_media_sources
+                        (canonical_url, source_host, source_page, source_title, media_id)
+                    VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT (canonical_url) DO UPDATE SET
+                        source_host = EXCLUDED.source_host,
+                        source_page = EXCLUDED.source_page,
+                        source_title = EXCLUDED.source_title,
+                        media_id = EXCLUDED.media_id,
+                        last_seen_at = NOW()
+                    """, canonical_url, host, source_page, title, int(row["id"]),
+                )
+
+    async def close(self) -> None:
+        if self._pool is not None:
+            await self._pool.close()
+            self._pool = None

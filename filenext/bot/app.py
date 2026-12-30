@@ -87,6 +87,7 @@ def _render(job: dict) -> str:
             f"├ 📄 Pages scanned: <b>{state.get('pages', 0)}</b>",
             f"├ 🎬 Posts discovered: <b>{state.get('discovered', 0)}</b>",
             f"├ ✅ Uploaded: <b>{state.get('uploaded', 0)}</b>",
+            f"├ ♻️ Duplicates skipped: <b>{state.get('duplicates', 0)}</b>",
             f"└ ❌ Failed: <b>{state.get('failed', 0)}</b>",
         ]
 
@@ -433,7 +434,7 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
         "chat_id": chat_id, "message_id": 0, "owner_id": user_id,
         "collection": True, "finished": False, "last_edit": 0.0, "task": current_task,
         "state": {"phase": "queued", "message": "Waiting for the downloader…",
-                  "pages": 0, "discovered": len(urls), "uploaded": 0, "failed": 0},
+                  "pages": 0, "discovered": len(urls), "uploaded": 0, "duplicates": 0, "failed": 0},
     }
     status = await context.bot.send_message(chat_id=chat_id, text=_render(job), parse_mode="HTML", reply_markup=_keyboard())
     job["message_id"] = status.message_id
@@ -455,9 +456,16 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                             state.update(phase="paused_ram", message="RAM limit reached; waiting for memory to fall below 80%.")
                         await ram_guard.wait_until_allowed()
                         result, thumbnail = await pipeline.process_with_thumbnail(video_url, progress_callback=progress)
-                        state.update(phase="crawling", uploaded=index, message=f"Uploaded {index} of {len(urls)}")
+                        if result.duplicate:
+                            state["duplicates"] = state.get("duplicates", 0) + 1
+                            state.update(phase="crawling", message=f"Duplicate skipped {index} of {len(urls)}")
+                            caption_title = f"<b>♻️ Duplicate skipped ({index}/{len(urls)})</b>"
+                        else:
+                            state["uploaded"] = state.get("uploaded", 0) + 1
+                            state.update(phase="crawling", message=f"Uploaded {index} of {len(urls)}")
+                            caption_title = f"<b>✅ Upload complete ({index}/{len(urls)})</b>"
                         caption = (
-                            f"<b>✅ Upload complete ({index}/{len(urls)})</b>\n\n"
+                            f"{caption_title}\n\n"
                             f"<b>File:</b> <code>{html.escape(result.name)}</code>\n"
                             f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}"
                         )
@@ -647,8 +655,12 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 job["state"].update(phase="extracting", message="Extracting metadata…")
                 await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
                 result, thumbnail = await pipeline.process_with_thumbnail(url, progress_callback=progress)
-                job["state"].update(phase="finished", message="Upload complete")
-                caption = (f"<b>✅ Upload complete</b>\n\n<b>File:</b> <code>{html.escape(result.name)}</code>\n"
+                job["state"].update(
+                    phase="finished",
+                    message="Duplicate detected — existing FileNext upload reused" if result.duplicate else "Upload complete",
+                )
+                caption_title = "<b>♻️ Duplicate detected — existing upload reused</b>" if result.duplicate else "<b>✅ Upload complete</b>"
+                caption = (f"{caption_title}\n\n<b>File:</b> <code>{html.escape(result.name)}</code>\n"
                            f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}")
                 if thumbnail:
                     try:
@@ -688,7 +700,12 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def post_init(application: Application):
-    """Publish commands in Telegram's native bot command menu."""
+    """Initialize persistent services and publish Telegram's native command menu."""
+    if pipeline:
+        try:
+            await pipeline.start()
+        except Exception:
+            log.exception("Could not initialize Neon duplicate registry; configured DB requests will retry on demand.")
     await application.bot.set_my_commands([
         BotCommand("start", "Start the bot"),
         BotCommand("help", "Show help and available features"),
@@ -701,6 +718,11 @@ async def post_init(application: Application):
     log.info("Telegram command menu registered; RAM guard started")
 
 
+async def post_shutdown(application: Application):
+    if pipeline:
+        await pipeline.close()
+
+
 def main():
     global pipeline
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -708,7 +730,12 @@ def main():
     if not token or not key:
         raise SystemExit("Set TELEGRAM_BOT_TOKEN and FILENEXT_API_KEY environment variables.")
     delete_after_upload = os.environ.get("DELETE_AFTER_UPLOAD", "true").strip().lower() in {"1", "true", "yes", "on"}
-    pipeline = MediaPipeline(key, workers=int(os.environ.get("UPLOAD_WORKERS", "4")), delete_after_upload=delete_after_upload)
+    pipeline = MediaPipeline(
+        key,
+        workers=int(os.environ.get("UPLOAD_WORKERS", "4")),
+        delete_after_upload=delete_after_upload,
+        database_url=os.environ.get("DATABASE_URL"),
+    )
     # Telegram API calls can be slow on mobile/Colab networks. Use explicit
     # timeouts for normal requests and long polling, rather than PTB's short defaults.
     telegram_request = HTTPXRequest(
@@ -722,7 +749,7 @@ def main():
     app = (Application.builder().token(token)
            .request(telegram_request)
            .get_updates_request(polling_request)
-           .post_init(post_init).build())
+           .post_init(post_init).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["system", "stats"], system_command))

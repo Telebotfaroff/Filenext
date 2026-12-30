@@ -33,6 +33,18 @@ python -m filenext.bot.app
 
 Do not commit `.env` or credentials.
 
+## Persistent duplicate detection (Neon)
+
+Set `DATABASE_URL` to a Neon PostgreSQL connection string to enable the persistent duplicate registry. The bot creates its tables and index automatically on startup; no manual SQL migration is needed. Leave it blank to run without cross-restart duplicate detection until Neon is configured.
+
+- Canonical source URL checks skip known posts before downloading.
+- SHA-256 checks catch byte-identical videos discovered through different post URLs.
+- A duplicate reuses the original FileNext file ID and share URL; it is not uploaded again.
+- Source aliases are recorded so the same video found in a category and a pornstar collection is recognized.
+- SHA-256 is calculated in bounded 4 MiB chunks to keep memory usage predictable.
+
+The database stores source URLs, titles, file sizes, SHA-256 fingerprints and FileNext identifiers/share URLs. It does not store video bytes.
+
 ## VePorn collections
 
 Send a VePorn category or pornstar listing URL (for example `/category/babe` or `/pornstar/blake-blossom`). The bot extracts video-post links from the first listing page and immediately starts processing them. While those videos are downloading/uploading, a background task follows pagination and queues newly discovered post URLs. Duplicate posts are skipped. Each post is processed one at a time and its FileNext link is returned in Telegram. The scanner is bounded to 100 listing pages per request; a failed later page does not discard posts already found.
@@ -53,6 +65,7 @@ The generic direct-file adapter is deliberately last so site-specific adapters g
 |---|---:|---|
 | `TELEGRAM_BOT_TOKEN` | required | Telegram control bot |
 | `FILENEXT_API_KEY` | required | FileNext API authentication |
+| `DATABASE_URL` | empty | Neon PostgreSQL connection string for persistent duplicate detection |
 | `UPLOAD_WORKERS` | 4 | Parallel FileNext parts (maximum 4) |
 | `DELETE_AFTER_UPLOAD` | true | Delete local video after FileNext confirms success; `false` keeps it on disk |
 | `LOG_LEVEL` | INFO | Logging level |

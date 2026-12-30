@@ -14,6 +14,7 @@ class UploadResult:
     share_url: str
     name: str
     size: int
+    duplicate: bool = False
 
 class FileNextUploadError(Exception): pass
 
