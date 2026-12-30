@@ -51,6 +51,28 @@ async def probe_video(path: Path) -> dict:
         return {}
 
 
+async def extract_poster_frame(video: Path) -> bytes | None:
+    """Extract one bounded JPEG frame when the source poster is unavailable."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-v", "error", "-i", str(video), "-map", "0:v:0",
+            "-frames:v", "1", "-vf", "scale=1280:1280:force_original_aspect_ratio=decrease",
+            "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "3", "pipe:1",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            output, _ = await asyncio.wait_for(process.communicate(), timeout=20)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if process.returncode is None:
+                process.kill()
+            await process.communicate()
+            raise
+        return output if process.returncode == 0 and output else None
+    except (OSError, asyncio.TimeoutError):
+        log.warning("Could not extract a fallback thumbnail frame.")
+        return None
+
+
 class TelegramUploader:
     """Own a persistent, upload-only MTProto session for the bot."""
 
@@ -113,6 +135,43 @@ class TelegramUploader:
         except (OSError, ValueError, Image.DecompressionBombError):
             return None
         return None
+
+    @staticmethod
+    def _prepare_photo(data: bytes | None) -> BytesIO | None:
+        if not data:
+            return None
+        try:
+            with Image.open(BytesIO(data)) as source:
+                image = ImageOps.exif_transpose(source).convert("RGB")
+                image.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
+                output = BytesIO()
+                image.save(output, "JPEG", quality=94, subsampling=0, optimize=True)
+                output.name = "poster.jpg"
+                output.seek(0)
+                return output
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return None
+
+    async def send_thumbnail(self, chat_id: int | str, video: str | Path, *, caption: str, thumb: bytes | None):
+        """Send a separate high-resolution photo, not the 320px video thumbnail."""
+        async with self._lock:
+            if not self.started or self._client is None:
+                raise RuntimeError("Telegram uploader is not started.")
+            photo = await asyncio.to_thread(self._prepare_photo, thumb)
+            if photo is None:
+                frame = await extract_poster_frame(Path(video))
+                photo = await asyncio.to_thread(self._prepare_photo, frame)
+            if photo is None:
+                raise ValueError("No thumbnail or fallback frame was available.")
+            try:
+                message = await self._client.send_photo(
+                    chat_id=chat_id, photo=photo, caption=caption, parse_mode=enums.ParseMode.HTML,
+                )
+                if message is None:
+                    raise RuntimeError("Telegram thumbnail upload did not complete.")
+                return message
+            finally:
+                photo.close()
 
     async def send_video(
         self,

@@ -61,6 +61,12 @@ SCHEMA = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS filenext_telegram_preferences (
+        user_id BIGINT PRIMARY KEY,
+        separate_thumbnail BOOLEAN NOT NULL DEFAULT FALSE
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS filenext_telegram_deliveries (
         chat_id BIGINT NOT NULL,
         canonical_url TEXT NOT NULL,
@@ -235,6 +241,28 @@ class DuplicateStore:
                         last_seen_at = NOW()
                     """, canonical_url, host, source_page, title, int(row["id"]),
                 )
+
+    async def get_separate_thumbnail(self, user_id: int) -> bool:
+        pool = await self._get_pool()
+        if pool is None:
+            return False
+        async with pool.acquire() as connection:
+            enabled = await connection.fetchval(
+                "SELECT separate_thumbnail FROM filenext_telegram_preferences WHERE user_id = $1", user_id
+            )
+        return bool(enabled)
+
+    async def set_separate_thumbnail(self, user_id: int, enabled: bool) -> None:
+        pool = await self._get_pool()
+        if pool is None:
+            raise RuntimeError("DATABASE_URL is required to save thumbnail preferences.")
+        async with pool.acquire() as connection:
+            await connection.execute(
+                """
+                INSERT INTO filenext_telegram_preferences (user_id, separate_thumbnail) VALUES ($1, $2)
+                ON CONFLICT (user_id) DO UPDATE SET separate_thumbnail = EXCLUDED.separate_thumbnail
+                """, user_id, enabled,
+            )
 
     async def get_upload_destination(self, user_id: int) -> str:
         pool = await self._get_pool()

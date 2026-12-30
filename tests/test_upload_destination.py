@@ -86,7 +86,8 @@ class UploadDestinationTests(unittest.IsolatedAsyncioTestCase):
             store = SimpleNamespace(configured=True, set_upload_destination=AsyncMock(),
                 get_upload_destination=AsyncMock(return_value=mode),
                 get_upload_channel=AsyncMock(return_value={"channel_id": -100123, "channel_title": "FileNext"}),
-                get_telegram_channel=AsyncMock(return_value={"channel_id": -100456, "channel_title": "Telegram"}))
+                get_telegram_channel=AsyncMock(return_value={"channel_id": -100456, "channel_title": "Telegram"}),
+                get_separate_thumbnail=AsyncMock(return_value=False))
             pipe = SimpleNamespace(duplicates=store, process_with_thumbnail=AsyncMock())
             with patch.object(app, "pipeline", pipe), patch.object(app, "telegram_uploader", SimpleNamespace(started=True)):
                 await app._set_destination(123, mode)
@@ -110,7 +111,7 @@ class UploadDestinationTests(unittest.IsolatedAsyncioTestCase):
         store = SimpleNamespace(configured=True,
             get_upload_destination=AsyncMock(return_value="both"),
             get_upload_channel=AsyncMock(return_value={"channel_id": -100123, "channel_title": "FileNext"}),
-            get_telegram_channel=AsyncMock(return_value=None))
+            get_telegram_channel=AsyncMock(return_value=None), get_separate_thumbnail=AsyncMock(return_value=False))
         pipe = SimpleNamespace(duplicates=store, process_with_thumbnail=AsyncMock())
         job = {"state": {}}
         with patch.object(app, "pipeline", pipe), patch.object(app, "telegram_uploader", SimpleNamespace(started=True)):
@@ -123,3 +124,44 @@ class UploadDestinationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app._duration_seconds("01:02:03"), 3723)
         self.assertEqual(app._duration_seconds("12.5"), 12)
         self.assertIsNone(app._duration_seconds(None))
+
+    async def test_separate_thumbnail_same_caption_and_target(self):
+        media = SimpleNamespace(title="Sample & video", duration="PT12S")
+        result = UploadResult("id", "https://example.com/share", "sample.mp4", 5)
+        for enabled in (False, True):
+            uploader = SimpleNamespace(started=True, send_video=AsyncMock(), send_thumbnail=AsyncMock())
+            with patch.object(app, "telegram_uploader", uploader):
+                callback = app._telegram_callback(None, -100456, {"state": {}}, separate_thumbnail=enabled)
+                await callback(Path("sample.mp4"), media, result, b"poster")
+            self.assertEqual(uploader.send_thumbnail.await_count, int(enabled))
+            if enabled:
+                video = uploader.send_video.call_args
+                photo = uploader.send_thumbnail.call_args
+                self.assertEqual(video.args[0], photo.args[0])
+                self.assertEqual(video.kwargs["caption"], photo.kwargs["caption"])
+                self.assertEqual(photo.kwargs["thumb"], b"poster")
+
+    async def test_thumbnail_failure_does_not_fail_uploaded_video(self):
+        media = SimpleNamespace(title="Sample", duration=12)
+        result = UploadResult("id", "", "sample.mp4", 5)
+        uploader = SimpleNamespace(started=True, send_video=AsyncMock(),
+                                   send_thumbnail=AsyncMock(side_effect=RuntimeError("photo failed")))
+        job = {"state": {}}
+        with patch.object(app, "telegram_uploader", uploader):
+            with self.assertLogs(app.log, level="ERROR"):
+                await app._telegram_callback(None, 123, job, separate_thumbnail=True)(Path("sample.mp4"), media, result, None)
+        uploader.send_video.assert_awaited_once()
+        self.assertIn("Video delivered", job["state"]["last_error"])
+
+    async def test_thumbnail_command_persists_setting(self):
+        store = SimpleNamespace(configured=True,
+            get_upload_destination=AsyncMock(return_value="both"),
+            get_upload_channel=AsyncMock(return_value=None),
+            get_telegram_channel=AsyncMock(return_value=None),
+            get_separate_thumbnail=AsyncMock(return_value=True),
+            set_separate_thumbnail=AsyncMock())
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=123), message=SimpleNamespace(reply_text=AsyncMock()))
+        with patch.object(app, "pipeline", SimpleNamespace(duplicates=store)):
+            await app.thumbnail_command(update, SimpleNamespace(args=["on"]))
+        store.set_separate_thumbnail.assert_awaited_once_with(123, True)
+        self.assertIn("Separate thumbnail: <b>ON</b>", update.message.reply_text.call_args.args[0])

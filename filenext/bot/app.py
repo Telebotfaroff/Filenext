@@ -571,17 +571,20 @@ async def _destination_panel(user_id: int):
     channel = await pipeline.duplicates.get_upload_channel(user_id)
     tg_channel = await pipeline.duplicates.get_telegram_channel(user_id)
     status = "Ready" if telegram_uploader and telegram_uploader.started else "Not connected"
+    separate_thumbnail = await pipeline.duplicates.get_separate_thumbnail(user_id)
     text = (
         "<b>📤 UPLOAD DESTINATION</b>\n\n"
         f"Current: <b>{DESTINATION_LABELS[mode]}</b>\n"
         f"☁️ FileNext: {_channel_label(channel)}\n"
         f"📤 Telegram: {_channel_label(tg_channel)}\n"
-        f"WZGram: <b>{status}</b>\n\n"
+        f"WZGram: <b>{status}</b>\n"
+        f"🖼 Separate thumbnail: <b>{'ON' if separate_thumbnail else 'OFF'}</b>\n\n"
         "Choose where future videos should be uploaded."
     )
     rows = [[InlineKeyboardButton(("✅ " if mode == value else "") + label,
                                   callback_data=f"menu:destination_{value}")]
             for value, label in DESTINATION_LABELS.items()]
+    rows.append([InlineKeyboardButton("🖼 Thumbnail: " + ("ON ✅" if separate_thumbnail else "OFF"), callback_data="menu:thumbnail_" + ("off" if separate_thumbnail else "on"))])
     rows.append([InlineKeyboardButton("📢 Upload channel", callback_data="menu:channel"),
                  InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")])
     return text, InlineKeyboardMarkup(rows)
@@ -610,6 +613,20 @@ async def destination_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
 
 
+async def thumbnail_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not pipeline or not pipeline.duplicates.configured:
+        await update.message.reply_text("DATABASE_URL is required to save thumbnail settings.")
+        return
+    value = context.args[0].lower() if context.args else "status"
+    if value in {"on", "off"}:
+        await pipeline.duplicates.set_separate_thumbnail(update.effective_user.id, value == "on")
+    elif value != "status":
+        await update.message.reply_text("Usage: /thumbnail on, /thumbnail off, or /thumbnail")
+        return
+    text, markup = await _destination_panel(update.effective_user.id)
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
 async def telegram_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Legacy switch: on means both, off means FileNext only."""
     value = context.args[0].lower() if context.args else "status"
@@ -634,7 +651,7 @@ def _duration_seconds(value) -> int | None:
     return None
 
 
-def _telegram_callback(context, chat_id: int, job: dict):
+def _telegram_callback(context, chat_id: int, job: dict, *, separate_thumbnail: bool = False):
     async def deliver(path, media, result, thumbnail):
         if not telegram_uploader or not telegram_uploader.started:
             raise RuntimeError("WZGram is not connected.")
@@ -658,6 +675,14 @@ def _telegram_callback(context, chat_id: int, job: dict):
             thumb=thumbnail, duration=_duration_seconds(media.duration),
             progress=progress,
         )
+        if separate_thumbnail:
+            try:
+                job["state"].update(message="Sending separate thumbnail…")
+                await telegram_uploader.send_thumbnail(chat_id, path, caption=caption, thumb=thumbnail)
+            except Exception:
+                # The video is already delivered. Do not retry/repost it because a photo failed.
+                log.exception("Separate Telegram thumbnail upload failed")
+                job["state"]["last_error"] = "Video delivered; separate thumbnail could not be sent."
     return deliver
 
 
@@ -672,7 +697,8 @@ async def _process_selected(context, user_id: int, job: dict, url: str, progress
     if mode in {"telegram", "both"}:
         if not telegram_uploader or not telegram_uploader.started:
             raise RuntimeError("WZGram is not connected. Check API_ID and API_HASH.")
-        callback = _telegram_callback(context, target, job)
+        separate_thumbnail = await pipeline.duplicates.get_separate_thumbnail(user_id)
+        callback = _telegram_callback(context, target, job, separate_thumbnail=separate_thumbnail)
     else:
         callback = None
     return await pipeline.process_with_thumbnail(
@@ -767,6 +793,10 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text, markup = await _channels_panel(user_id)
     elif action == "destination":
         text, markup = await _destination_panel(user_id)
+    elif action in {"thumbnail_on", "thumbnail_off"}:
+        if pipeline and pipeline.duplicates.configured:
+            await pipeline.duplicates.set_separate_thumbnail(user_id, action == "thumbnail_on")
+        text, markup = await _destination_panel(user_id)
     elif action.startswith("destination_") or action in {"telegram_on", "telegram_off"}:
         mode = {"telegram_on": "both", "telegram_off": "filenext"}.get(action, action.removeprefix("destination_"))
         if mode not in DESTINATION_LABELS:
@@ -783,7 +813,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await remover(user_id)
         text, markup = await _channels_panel(user_id)
     elif action == "settings":
-        text = "<b>⚙️ SETTINGS & CONTROLS</b>\n\n/setram MB — configure RAM protection\n/destination — choose upload destination\n/setchannel — set FileNext link channel\n/settgchannel — set Telegram video channel\n/removechannel — remove FileNext channel\n/removetgchannel — remove Telegram channel\n/cancel — cancel your processes\n/cancelall — cancel all users’ processes"
+        text = "<b>⚙️ SETTINGS & CONTROLS</b>\n\n/setram MB — configure RAM protection\n/destination — choose upload destination\n/thumbnail — configure separate Telegram photo\n/setchannel — set FileNext link channel\n/settgchannel — set Telegram video channel\n/removechannel — remove FileNext channel\n/removetgchannel — remove Telegram channel\n/cancel — cancel your processes\n/cancelall — cancel all users’ processes"
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("📤 Upload destination", callback_data="menu:destination")], [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")]])
     elif action == "help":
         text = "<b>❔ HELP</b>\n\n• Send a video URL for a single upload.\n• Send a category/pornstar URL to scan a collection.\n• Use ADL for continuous random uploads.\n• Open Live jobs to cancel your active work.\n• System monitor shows CPU, RAM and RAM guard status."
@@ -1309,6 +1339,7 @@ async def post_init(application: Application):
         BotCommand("removechannel", "Remove the saved upload channel"),
         BotCommand("telegram", "Enable or disable Telegram video upload"),
         BotCommand("destination", "Select FileNext, Telegram or both"),
+        BotCommand("thumbnail", "Enable or disable separate Telegram thumbnail"),
         BotCommand("start", "Start the bot"),
         BotCommand("help", "Show help and available features"),
         BotCommand("system", "Show CPU and RAM usage"),
@@ -1380,6 +1411,7 @@ def main():
     app.add_handler(CommandHandler("removechannel", removechannel_command))
     app.add_handler(CommandHandler("telegram", telegram_command))
     app.add_handler(CommandHandler("destination", destination_command))
+    app.add_handler(CommandHandler("thumbnail", thumbnail_command))
     app.add_handler(CallbackQueryHandler(refresh_system_stats, pattern="^system_refresh$"))
     app.add_handler(CallbackQueryHandler(refresh_status, pattern="^job_refresh$"))
     app.add_handler(CallbackQueryHandler(cancel_callback, pattern="^job_cancel($|_all$|_user$)"))

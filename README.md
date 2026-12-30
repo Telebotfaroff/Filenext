@@ -104,3 +104,7 @@ Use `/destination` to select FileNext only, Telegram only or both. Settings are 
 
 
 Legacy `/telegram on` selects both; `/telegram off` selects FileNext only. All modes work with single, collection, and ADL transfers. `DATABASE_URL` is required for persistence.
+
+### Separate Telegram thumbnail photo
+
+Use /thumbnail on (or the Thumbnail toggle under /destination) to send a separate, high-quality photo immediately after each successful Telegram video upload. The two posts use the identical caption and Telegram video channel. The setting defaults to off, persists per user in Neon, and applies to single, collection and ADL uploads. If a source poster is unavailable, FFmpeg extracts a frame. Photo failures are logged without retrying an already delivered video. /thumbnail off restores video-only delivery; FileNext link posts are unchanged.

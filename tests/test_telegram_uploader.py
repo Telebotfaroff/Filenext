@@ -113,3 +113,47 @@ class TelegramUploaderTests(unittest.IsolatedAsyncioTestCase):
                 kwargs = client.send_video.call_args.kwargs
                 self.assertEqual((kwargs["duration"], kwargs["width"], kwargs["height"]), (3, 320, 240))
                 await uploader.stop()
+
+    async def test_separate_photo_uses_full_poster_and_caption(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            raw = BytesIO()
+            Image.new("RGB", (1280, 720), "blue").save(raw, "PNG")
+            with patch("filenext.uploaders.telegram.Client") as client_type:
+                client = client_type.return_value
+                client.start = AsyncMock()
+                client.stop = AsyncMock()
+                async def send(**kwargs):
+                    self.assertEqual(kwargs["chat_id"], 123)
+                    self.assertEqual(kwargs["caption"], "<b>Same caption</b>")
+                    self.assertEqual(kwargs["parse_mode"], ParseMode.HTML)
+                    with Image.open(kwargs["photo"]) as image:
+                        self.assertEqual(image.size, (1280, 720))
+                    return object()
+                client.send_photo = AsyncMock(side_effect=send)
+                uploader = TelegramUploader("12345", "dummy", "12345:dummy", workdir=workdir)
+                await uploader.start()
+                await uploader.send_thumbnail(123, Path(workdir) / "sample.mp4", caption="<b>Same caption</b>", thumb=raw.getvalue())
+                client.send_photo.assert_awaited_once()
+                await uploader.stop()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
+    async def test_separate_photo_falls_back_to_video_frame(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = Path(workdir) / "sample.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "color=c=blue:s=320x240:r=10", "-t", "1",
+                            "-c:v", "mpeg4", str(path)], check=True)
+            with patch("filenext.uploaders.telegram.Client") as client_type:
+                client = client_type.return_value
+                client.start = AsyncMock()
+                client.stop = AsyncMock()
+                async def send(**kwargs):
+                    with Image.open(kwargs["photo"]) as image:
+                        self.assertGreater(image.width, 0)
+                    return object()
+                client.send_photo = AsyncMock(side_effect=send)
+                uploader = TelegramUploader("12345", "dummy", "12345:dummy", workdir=workdir)
+                await uploader.start()
+                await uploader.send_thumbnail(123, path, caption="Sample", thumb=None)
+                client.send_photo.assert_awaited_once()
+                await uploader.stop()
