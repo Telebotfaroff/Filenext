@@ -99,7 +99,8 @@ def _expected_length(response: httpx.Response) -> int:
 
 async def download_to_file(media: ExtractedMedia, destination: Path, *, chunk_bytes: int = 1024 * 1024, progress_callback: Callable[[dict], Awaitable[None]] | None = None) -> int:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    headers = {"User-Agent": "Mozilla/5.0 FileNextBot/1.0", "Referer": media.source_page,
+    headers = {"User-Agent": media.download_user_agent or "Mozilla/5.0 FileNextBot/1.0",
+               "Referer": media.download_referer or media.source_page,
                "Accept": "video/*, application/octet-stream;q=0.9, */*;q=0.1", "Accept-Encoding": "identity"}
     total = 0
     started = time.monotonic()

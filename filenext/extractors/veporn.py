@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import asyncio
 import re
+from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse, urldefrag
 
@@ -61,6 +62,65 @@ def _videos(value):
             yield value
         if "@graph" in value:
             yield from _videos(value["@graph"])
+
+
+
+class _PlayerMetadata(HTMLParser):
+    """Collect explicitly declared media sources from an embedded HTML player."""
+    def __init__(self):
+        super().__init__()
+        self.candidates = []
+        self.scripts = []
+        self.in_script = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        tag = tag.lower()
+        if tag in {"video", "source"} and attrs.get("src"):
+            self.candidates.append((attrs["src"], attrs.get("type", "")))
+        elif tag == "meta" and (attrs.get("property") or "").lower() in {
+            "og:video", "og:video:url", "og:video:secure_url"
+        } and attrs.get("content"):
+            self.candidates.append((attrs["content"], ""))
+        elif tag == "script":
+            self.in_script = True
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "script":
+            self.in_script = False
+
+    def handle_data(self, data):
+        if self.in_script:
+            self.scripts.append(data)
+
+
+def _direct_player_candidates(page_text: str, page_url: str) -> list[str]:
+    parser = _PlayerMetadata()
+    parser.feed(page_text)
+    candidates = list(parser.candidates)
+    # Plain, quoted player fields only; never execute player scripts.
+    for script in parser.scripts:
+        for match in re.finditer(r"""(?:["']?(?:file|src|url|contentUrl|videoUrl|video_url)["']?)\s*[:=]\s*(["'])(.*?)\1""", script, re.I | re.S):
+            raw = match.group(2)
+            try:
+                raw = json.loads('"' + raw + '"')
+            except (ValueError, TypeError):
+                raw = raw.replace(r"\/", "/")
+            candidates.append((raw, ""))
+    urls = []
+    for candidate, mime in candidates:
+        url = urljoin(page_url, unescape(candidate.strip()))
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            continue
+        if parsed.path.lower().endswith((".mp4", ".m4v", ".webm", ".mov")) or mime.lower().split(";", 1)[0] in {"video/mp4", "video/webm", "video/quicktime"}:
+            if url not in urls:
+                urls.append(url)
+    # Prefer the highest explicitly named common resolution, preserve original order otherwise.
+    def quality(url):
+        match = re.search(r"(?:^|[/_.-])(2160|1440|1080|720|480|360)(?:p)?(?:[./_-]|$)", urlparse(url).path, re.I)
+        return int(match.group(1)) if match else 0
+    return sorted(urls, key=quality, reverse=True)
 
 
 def _is_video_path(path: str) -> bool:
@@ -237,6 +297,50 @@ class VePornExtractor(BaseExtractor):
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    async def _resolve_media(self, client: httpx.AsyncClient, media_url: str, page_url: str):
+        """Resolve a contentUrl that may point to an ordinary embedded player."""
+        try:
+            async with client.stream("GET", media_url, headers={
+                "Range": "bytes=0-0", "Referer": page_url, "Accept": "video/*, application/octet-stream, */*"
+            }) as probe:
+                if probe.status_code not in {200, 206}:
+                    raise ExtractionError(f"Media validation failed: HTTP {probe.status_code}.")
+                content_type = probe.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                final_url = str(probe.url)
+            if content_type not in {"text/html", "application/xhtml+xml"}:
+                return final_url, page_url
+            if urlparse(final_url).path.lower().endswith((".mp4", ".m4v", ".webm", ".mov")):
+                raise ExtractionError("The direct media URL returned an HTML error page.")
+            # A Range request may only return one byte of HTML. Fetch the complete
+            # bounded player document, retaining the original page as referer.
+            async with client.stream("GET", final_url, headers={
+                "Referer": page_url, "Accept": "text/html,application/xhtml+xml"
+            }) as player:
+                player.raise_for_status()
+                player_url = str(player.url)
+                body = bytearray()
+                async for block in player.aiter_bytes():
+                    if len(body) + len(block) > self.max_page_bytes:
+                        raise ExtractionError("Embedded player page exceeds the configured size limit.")
+                    body.extend(block)
+                html = bytes(body).decode(player.encoding or "utf-8", errors="replace")
+            candidates = _direct_player_candidates(html, player_url)
+            if not candidates:
+                raise ExtractionError("Embedded player did not expose a direct MP4/WebM video URL in its HTML.")
+            for candidate in candidates[:8]:
+                try:
+                    async with client.stream("GET", candidate, headers={
+                        "Range": "bytes=0-0", "Referer": player_url, "Accept": "video/*, application/octet-stream, */*"
+                    }) as probe:
+                        mime = probe.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                        if probe.status_code in {200, 206} and (not mime or mime.startswith("video/") or mime in {"application/octet-stream", "binary/octet-stream"}):
+                            return str(probe.url), player_url
+                except httpx.HTTPError:
+                    continue
+            raise ExtractionError("Embedded player exposed video links, but none returned a valid media response.")
+        except httpx.HTTPError as exc:
+            raise ExtractionError(f"Could not resolve media URL: {exc}") from exc
+
     async def extract(self, url: str, *, validate_media: bool = True) -> ExtractedMedia:
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or not self.matches(url):
@@ -279,14 +383,9 @@ class VePornExtractor(BaseExtractor):
             media_url = urljoin(page_url, str(video["contentUrl"]))
             if urlparse(media_url).scheme not in {"http", "https"}:
                 raise ExtractionError("Extracted media URL is not HTTP(S).")
+            download_referer = page_url
             if validate_media:
-                try:
-                    async with client.stream("GET", media_url,
-                        headers={"Range": "bytes=0-0", "Referer": page_url}) as probe:
-                        if probe.status_code not in {200, 206}:
-                            raise ExtractionError(f"Media validation failed: HTTP {probe.status_code}.")
-                except httpx.HTTPError as exc:
-                    raise ExtractionError(f"Could not validate media URL: {exc}") from exc
+                media_url, download_referer = await self._resolve_media(client, media_url, page_url)
 
             thumb = video.get("thumbnailUrl")
             # VideoObject may expose multiple thumbnail sizes or ImageObject entries.
@@ -319,4 +418,6 @@ class VePornExtractor(BaseExtractor):
                 video.get("duration"),
                 thumbnail_url,
                 False,
+                download_referer=download_referer,
+                download_user_agent=self.user_agent,
             )

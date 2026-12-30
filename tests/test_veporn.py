@@ -191,6 +191,59 @@ class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(VePornExtractionError, "exceeds"):
             await extractor.extract(PAGE_URL, validate_media=False)
 
+    async def test_resolves_embedded_player_to_direct_cdn_with_referer(self):
+        player = "https://player.example/video/123/"
+        low = "https://cdn.example/pubs/123/480.mp4"
+        high = "https://cdn.example/pubs/123/1080.mp4"
+        initial = HTML.replace(MEDIA_URL, player)
+        requests = []
+        async def handler(request):
+            requests.append(request)
+            if str(request.url) == PAGE_URL:
+                return httpx.Response(200, text=initial, headers={"content-type": "text/html"})
+            if str(request.url) == player:
+                self.assertEqual(request.headers["referer"], PAGE_URL)
+                if "range" in request.headers:
+                    return httpx.Response(206, content=b"<", headers={"content-type": "text/html"})
+                return httpx.Response(200, text=f'<video><source src="{low}" type="video/mp4"></video><script>var sources = [{{file: "{high}"}}];</script>', headers={"content-type": "text/html"})
+            if str(request.url) == high:
+                self.assertEqual(request.headers["referer"], player)
+                return httpx.Response(206, content=b"x", headers={"content-type": "video/mp4"})
+            raise AssertionError(f"Unexpected request: {request.url}")
+        extractor = VePornExtractor(transport=httpx.MockTransport(handler))
+        result = await extractor.extract(PAGE_URL)
+        self.assertEqual(result.download_url, high)
+        self.assertEqual(result.download_referer, player)
+        self.assertEqual(result.source_page, PAGE_URL)
+        self.assertEqual(result.duration, "PT22M1S")
+        self.assertEqual(result.thumbnail_url, "https://veporn.com/uploads/thumbnails/sample.jpg")
+        self.assertEqual(result.download_user_agent, extractor.user_agent)
+
+    async def test_embedded_player_tries_next_candidate_if_cdn_returns_html(self):
+        player = "https://player.example/video/123/"
+        high = "https://cdn.example/1080.mp4"
+        low = "https://cdn.example/720.mp4"
+        async def handler(request):
+            if str(request.url) == PAGE_URL:
+                return httpx.Response(200, text=HTML.replace(MEDIA_URL, player))
+            if str(request.url) == player:
+                return httpx.Response(200, text=f'<video><source src="{high}"><source src="{low}"></video>', headers={"content-type": "text/html"})
+            if str(request.url) == high:
+                return httpx.Response(200, text="Error", headers={"content-type": "text/html"})
+            if str(request.url) == low:
+                return httpx.Response(206, content=b"x", headers={"content-type": "application/octet-stream"})
+            raise AssertionError(request.url)
+        result = await VePornExtractor(transport=httpx.MockTransport(handler)).extract(PAGE_URL)
+        self.assertEqual(result.download_url, low)
+
+    async def test_embedded_player_without_source_fails_clearly(self):
+        player = "https://player.example/video/123/"
+        async def handler(request):
+            if str(request.url) == PAGE_URL:
+                return httpx.Response(200, text=HTML.replace(MEDIA_URL, player))
+            return httpx.Response(200, text="<html>No video source</html>", headers={"content-type": "text/html"})
+        with self.assertRaisesRegex(VePornExtractionError, "did not expose"):
+            await VePornExtractor(transport=httpx.MockTransport(handler)).extract(PAGE_URL)
 
 
 if __name__ == "__main__":

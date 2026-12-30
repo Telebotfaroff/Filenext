@@ -116,3 +116,7 @@ Send /start or /menu to display the persistent keyboard. Shortcuts open interact
 ### Download validation
 
 All newly downloaded video files are checked before uploading to either destination. HTML/JSON error responses, incomplete HTTP ranges, byte-count mismatches, invalid video streams and severe duration mismatches are rejected and deleted instead of being uploaded. FFprobe is required (installed by the Colab notebook). Legacy duplicate entries under 64 KiB without validation are ignored so accidental tiny uploads can be retried; verified small clips remain valid. Existing remote uploads are not deleted automatically.
+
+### Embedded media links
+
+If a video page's contentUrl returns an HTML player rather than a direct media response, the extractor reads the bounded player document and tries explicitly declared MP4/WebM sources (including plain player configuration fields). The chosen media source is validated via a range request, and the player URL is used as its download referer. Original page title, thumbnail and duration are preserved. Players that do not expose a direct source in HTML fail clearly rather than uploading HTML as a video.
