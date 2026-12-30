@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from filenext.pipeline import MediaPipeline
+from filenext.downloader import DownloadError
 from filenext.uploaders.filenext import UploadResult
 from filenext.bot import app
 
@@ -165,3 +166,17 @@ class UploadDestinationTests(unittest.IsolatedAsyncioTestCase):
             await app.thumbnail_command(update, SimpleNamespace(args=["on"]))
         store.set_separate_thumbnail.assert_awaited_once_with(123, True)
         self.assertIn("Separate thumbnail: <b>ON</b>", update.message.reply_text.call_args.args[0])
+
+    async def test_invalid_download_never_reaches_either_uploader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = MediaPipeline("dummy", temp_dir=tmp)
+            pipeline.registry = SimpleNamespace(extract=AsyncMock(return_value=SimpleNamespace(
+                title="sample.mp4", thumbnail_url=None, duration="PT40M4S", source_page="https://example.com/video")))
+            pipeline.uploader = SimpleNamespace(upload=AsyncMock())
+            telegram = AsyncMock()
+            with patch("filenext.pipeline.download_to_file", side_effect=DownloadError("Invalid video")):
+                with self.assertRaisesRegex(DownloadError, "Invalid video"):
+                    await pipeline.process("https://example.com/video", destination="both",
+                        telegram_upload_callback=telegram, telegram_chat_id=123)
+            pipeline.uploader.upload.assert_not_awaited()
+            telegram.assert_not_awaited()

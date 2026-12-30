@@ -34,6 +34,7 @@ SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS filenext_media_sources_media_id_idx ON filenext_media_sources(media_id)",
+    "ALTER TABLE filenext_media_files ADD COLUMN IF NOT EXISTS validated_video BOOLEAN NOT NULL DEFAULT FALSE",
     """
     CREATE TABLE IF NOT EXISTS filenext_upload_channels (
         user_id BIGINT PRIMARY KEY,
@@ -77,6 +78,7 @@ SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS filenext_telegram_delivery_hash_idx ON filenext_telegram_deliveries(chat_id, sha256)",
+    "ALTER TABLE filenext_telegram_deliveries ADD COLUMN IF NOT EXISTS validated_video BOOLEAN NOT NULL DEFAULT FALSE",
 )
 
 
@@ -171,7 +173,7 @@ class DuplicateStore:
                 SELECT f.id AS media_id, f.file_id, f.share_url, f.title, f.size_bytes
                 FROM filenext_media_sources s
                 JOIN filenext_media_files f ON f.id = s.media_id
-                WHERE s.canonical_url = $1
+                WHERE s.canonical_url = $1 AND (f.validated_video OR f.size_bytes >= 65536)
                 """, canonical_url,
             )
         return self._record(row)
@@ -184,7 +186,7 @@ class DuplicateStore:
             row = await connection.fetchrow(
                 """
                 SELECT id AS media_id, file_id, share_url, title, size_bytes
-                FROM filenext_media_files WHERE sha256 = $1
+                FROM filenext_media_files WHERE sha256 = $1 AND (validated_video OR size_bytes >= 65536)
                 """, sha256,
             )
         return self._record(row)
@@ -222,9 +224,11 @@ class DuplicateStore:
                 row = await connection.fetchrow(
                     """
                     INSERT INTO filenext_media_files
-                        (sha256, title, size_bytes, file_id, share_url)
-                    VALUES ($1, $2, $3, $4, $5)
-                    ON CONFLICT (sha256) DO UPDATE SET updated_at = NOW()
+                        (sha256, title, size_bytes, file_id, share_url, validated_video)
+                    VALUES ($1, $2, $3, $4, $5, TRUE)
+                    ON CONFLICT (sha256) DO UPDATE SET updated_at = NOW(),
+                        file_id = EXCLUDED.file_id, share_url = EXCLUDED.share_url,
+                        size_bytes = EXCLUDED.size_bytes, validated_video = TRUE
                     RETURNING id
                     """, sha256, result.name, result.size, result.file_id, result.share_url,
                 )
@@ -303,6 +307,7 @@ class DuplicateStore:
                 """
                 SELECT title, size_bytes, sha256 FROM filenext_telegram_deliveries
                 WHERE chat_id = $1 AND (canonical_url = $2 OR sha256 = $3)
+                    AND (validated_video OR size_bytes >= 65536)
                 LIMIT 1
                 """, chat_id, canonical_url, sha256,
             )
@@ -314,9 +319,11 @@ class DuplicateStore:
         async with pool.acquire() as connection:
             await connection.execute(
                 """
-                INSERT INTO filenext_telegram_deliveries (chat_id, canonical_url, sha256, title, size_bytes)
-                VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (chat_id, canonical_url) DO NOTHING
+                INSERT INTO filenext_telegram_deliveries (chat_id, canonical_url, sha256, title, size_bytes, validated_video)
+                VALUES ($1, $2, $3, $4, $5, TRUE)
+                ON CONFLICT (chat_id, canonical_url) DO UPDATE SET
+                    sha256 = EXCLUDED.sha256, title = EXCLUDED.title, size_bytes = EXCLUDED.size_bytes,
+                    validated_video = TRUE
                 """, chat_id, canonical_url, sha256, title, size,
             )
 

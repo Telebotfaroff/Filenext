@@ -112,3 +112,7 @@ Use /thumbnail on (or the Thumbnail toggle under /destination) to send a separat
 ### Interactive reply keyboard
 
 Send /start or /menu to display the persistent keyboard. Shortcuts open interactive panels for downloads, collections, ADL start/stop, live jobs, CPU/RAM, channel setup, destinations, thumbnails and cancellation. Channel setup accepts a channel ID, @username or forwarded channel post. URL transfers run in the background so menu and cancel buttons stay responsive.
+
+### Download validation
+
+All newly downloaded video files are checked before uploading to either destination. HTML/JSON error responses, incomplete HTTP ranges, byte-count mismatches, invalid video streams and severe duration mismatches are rejected and deleted instead of being uploaded. FFprobe is required (installed by the Colab notebook). Legacy duplicate entries under 64 KiB without validation are ignored so accidental tiny uploads can be retried; verified small clips remain valid. Existing remote uploads are not deleted automatically.
