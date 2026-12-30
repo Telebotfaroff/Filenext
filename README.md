@@ -100,7 +100,7 @@ The bot maintains one compact status message per job with live crawling, downloa
 
 Configure FileNext links with `/setchannel @username` and Telegram videos independently with `/settgchannel @username`. Numeric channel IDs are supported, or forward a channel post and reply to it with either command. The bot must be a channel admin. Use `/channel` to view both channels and `/removechannel` or `/removetgchannel` to remove one. The existing FileNext channel is preserved. Telegram videos go to the user's private chat until a Telegram channel is configured; they never implicitly use the FileNext channel.
 
-Use `/destination` to select FileNext only, Telegram only or both. Settings are stored per user in Neon. Telegram video uploads use FFprobe to read actual duration and resolution, with source duration as a fallback. Install FFmpeg (including ffprobe) on the host; the Colab notebook installs it when missing. If neither source yields a duration the upload fails with a clear error instead of publishing a video with zero duration.
+Use `/destination` to select FileNext only, Telegram only or both. Settings are stored per user in Neon. Telegram video uploads use FFprobe to read actual duration and resolution, with source duration as a fallback. FFmpeg/FFprobe are used when installed; on hosts without system tools, PyAV (installed by requirements.txt) provides the fallback for validation, metadata, and thumbnail frames. If neither source yields a duration the upload fails with a clear error instead of publishing a video with zero duration.
 
 
 Legacy `/telegram on` selects both; `/telegram off` selects FileNext only. All modes work with single, collection, and ADL transfers. `DATABASE_URL` is required for persistence.
@@ -115,8 +115,10 @@ Send /start or /menu to display the persistent keyboard. Shortcuts open interact
 
 ### Download validation
 
-All newly downloaded video files are checked before uploading to either destination. HTML/JSON error responses, incomplete HTTP ranges, byte-count mismatches, invalid video streams and severe duration mismatches are rejected and deleted instead of being uploaded. FFprobe is required (installed by the Colab notebook). Legacy duplicate entries under 64 KiB without validation are ignored so accidental tiny uploads can be retried; verified small clips remain valid. Existing remote uploads are not deleted automatically.
+All newly downloaded video files are checked before uploading to either destination. HTML/JSON error responses, incomplete HTTP ranges, byte-count mismatches, invalid video streams and severe duration mismatches are rejected and deleted instead of being uploaded. FFprobe is preferred when available; PyAV provides validation on hosts without FFprobe. Legacy duplicate entries under 64 KiB without validation are ignored so accidental tiny uploads can be retried; verified small clips remain valid. Existing remote uploads are not deleted automatically.
 
 ### Embedded media links
 
 If a video page's contentUrl returns an HTML player rather than a direct media response, the extractor reads the bounded player document and tries explicitly declared MP4/WebM sources (including plain player configuration fields). The chosen media source is validated via a range request, and the player URL is used as its download referer. Original page title, thumbnail and duration are preserved. Players that do not expose a direct source in HTML fail clearly rather than uploading HTML as a video.
+
+BotNext uses `python -u bot.py`. Rebuild with `pip install -r requirements.txt`; no system FFmpeg installation is required when PyAV's wheel is available.

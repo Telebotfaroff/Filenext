@@ -12,6 +12,7 @@ from typing import Callable
 
 from PIL import Image, ImageOps
 from pyrogram import Client, enums
+from filenext.video_inspection import inspect_video, extract_frame, VideoInspectionError
 
 
 log = logging.getLogger(__name__)
@@ -46,7 +47,15 @@ async def probe_video(path: Path) -> dict:
         return {"duration": max(1, round(seconds)) if seconds else 0,
                 "width": int(positive(stream.get("width"))),
                 "height": int(positive(stream.get("height")))}
-    except (OSError, ValueError, asyncio.TimeoutError):
+    except OSError:
+        try:
+            metadata = await asyncio.wait_for(asyncio.to_thread(inspect_video, path), timeout=20)
+            metadata["duration"] = max(1, round(metadata["duration"]))
+            return metadata
+        except (VideoInspectionError, asyncio.TimeoutError):
+            log.warning("Could not inspect video metadata using PyAV.")
+            return {}
+    except (ValueError, asyncio.TimeoutError):
         log.warning("Could not probe video metadata; using available source duration.")
         return {}
 
@@ -68,7 +77,13 @@ async def extract_poster_frame(video: Path) -> bytes | None:
             await process.communicate()
             raise
         return output if process.returncode == 0 and output else None
-    except (OSError, asyncio.TimeoutError):
+    except OSError:
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(extract_frame, video), timeout=20)
+        except (VideoInspectionError, asyncio.TimeoutError):
+            log.warning("Could not extract a fallback frame using PyAV.")
+            return None
+    except asyncio.TimeoutError:
         log.warning("Could not extract a fallback thumbnail frame.")
         return None
 

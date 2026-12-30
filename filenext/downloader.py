@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 from filenext.models import ExtractedMedia
+from filenext.video_inspection import inspect_video, VideoInspectionError
 
 
 class DownloadError(Exception):
@@ -46,8 +47,15 @@ async def validate_video_file(path: Path, expected_duration=None) -> None:
             "-of", "json", str(path),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
-    except OSError as exc:
-        raise DownloadError("FFprobe is required to validate downloaded videos. Install FFmpeg.") from exc
+    except OSError:
+        try:
+            metadata = await asyncio.wait_for(asyncio.to_thread(inspect_video, path), timeout=30)
+        except VideoInspectionError as exc:
+            raise DownloadError(str(exc)) from exc
+        except asyncio.TimeoutError as exc:
+            raise DownloadError("Video validation timed out.") from exc
+        _validate_expected_duration(metadata["duration"], expected_duration)
+        return
     try:
         output, _ = await asyncio.wait_for(process.communicate(), timeout=30)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
@@ -70,6 +78,10 @@ async def validate_video_file(path: Path, expected_duration=None) -> None:
         actual = 0
     if not valid:
         raise DownloadError("The downloaded file has no valid video stream or duration.")
+    _validate_expected_duration(actual, expected_duration)
+
+
+def _validate_expected_duration(actual: float, expected_duration) -> None:
     expected = _source_duration(expected_duration)
     # Allow inaccurate website metadata, but reject a short preview in place of a long video.
     if expected >= 60 and actual < expected * 0.5 and expected - actual > 30:
