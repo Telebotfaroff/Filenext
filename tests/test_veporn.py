@@ -160,6 +160,26 @@ class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
                     ["https://veporn.com/filtered-scene-123"],
                 )
 
+    async def test_random_feed_ignores_category_and_non_video_links(self):
+        html = """
+        <a class="video-card" href="/ebony">Category</a>
+        <a class="post" href="/russian">Tag</a>
+        <a class="video-title" href="/young-and-fearless-129179">Real video</a>
+        <a href="/category/babe">Category page</a>
+        <a href="/page/2">Pagination</a>
+        """
+
+        async def handler(request):
+            return httpx.Response(
+                200, text=html,
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=request,
+            )
+
+        extractor = VePornExtractor(transport=httpx.MockTransport(handler))
+        videos = await extractor.list_video_urls("https://veporn.com/videos")
+        self.assertEqual(videos, ["https://veporn.com/young-and-fearless-129179"])
+
     async def test_page_size_is_bounded(self):
         async def handler(request):
             return httpx.Response(200, text=HTML, headers={"content-type": "text/html; charset=utf-8"}, request=request)
