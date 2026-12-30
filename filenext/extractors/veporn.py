@@ -132,6 +132,16 @@ class VePornExtractor(BaseExtractor):
         next_pages = list(dict.fromkeys(next_pages))
         return videos, next_pages, cursor_info
 
+    async def list_video_urls(self, url: str) -> list[str]:
+        """Read only the supplied feed page; /videos has no pagination."""
+        if url.rstrip("/") != "https://veporn.com/videos":
+            raise ExtractionError("Unsupported random-video feed URL.")
+        headers = {"User-Agent": self.user_agent, "Accept": "text/html,application/xhtml+xml"}
+        async with httpx.AsyncClient(headers=headers, follow_redirects=True,
+            timeout=httpx.Timeout(self.timeout, connect=8), transport=self.transport) as client:
+            videos, _next_pages, _cursor_info = await self._fetch_listing(client, url)
+        return videos
+
     async def iter_collection_pages(self, url: str):
         """Yield listing pages while a bounded producer scans later pages in background."""
         if not self.is_collection_url(url) or not self.matches(url):
