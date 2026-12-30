@@ -376,8 +376,8 @@ async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _answer_callback_safely(query, "This process is no longer running.", show_alert=True)
 
 
-async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: int, caption: str, thumbnail: bytes | None) -> bool:
-    """Publish a completed FileNext result to this user's configured channel."""
+async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: int, result, metadata: dict | None = None) -> bool:
+    """Publish a clean text-only FileNext video announcement to the configured channel."""
     if not pipeline or not pipeline.duplicates.configured:
         return False
     try:
@@ -385,11 +385,16 @@ async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: i
         if not channel:
             return False
         chat_id = int(channel["channel_id"])
-        if thumbnail:
-            await context.bot.send_photo(chat_id=chat_id, photo=BytesIO(thumbnail), caption=caption[:1024], parse_mode="HTML")
-        else:
-            await context.bot.send_message(chat_id=chat_id, text=caption, parse_mode="HTML", disable_web_page_preview=False)
-        log.info("Published FileNext result to configured channel %s for user %s", chat_id, user_id)
+        title = (metadata or {}).get("media_title") or result.name
+        duration = (metadata or {}).get("duration")
+        header = '<a href="https://t.me/lokidevx">☁️ DEVX</a> · <b>FILENEXT VIDEO</b>'
+        lines = [header, "", f"🎬 <b>{html.escape(str(title))}</b>"]
+        if duration:
+            lines.append(f"⏱ {html.escape(str(duration))}")
+        lines.extend(["", f"🔗 {html.escape(result.share_url)}"])
+        post = "\n".join(lines)
+        await context.bot.send_message(chat_id=chat_id, text=post, parse_mode="HTML", disable_web_page_preview=True)
+        log.info("Published FileNext text post to configured channel %s for user %s", chat_id, user_id)
         return True
     except Exception:
         log.exception("Could not publish FileNext result to the user's configured upload channel")
@@ -553,7 +558,7 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                         else:
                             await context.bot.send_message(chat_id=chat_id, text=caption,
                                                            parse_mode="HTML", disable_web_page_preview=True)
-                        await _publish_upload_channel(context, user_id, caption, thumbnail)
+                        await _publish_upload_channel(context, user_id, result, {"media_title": result.name})
                     except Exception as item_exc:
                         log.exception("Collection item failed: %s", video_url)
                         state["failed"] = state.get("failed", 0) + 1
