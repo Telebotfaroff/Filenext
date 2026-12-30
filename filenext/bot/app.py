@@ -423,8 +423,12 @@ async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: i
         return None
     try:
         channel = await pipeline.duplicates.get_upload_channel(user_id)
-        if not channel:
-            return None
+    except Exception:
+        log.exception("Could not look up the user's configured upload channel")
+        return None
+    if not channel:
+        return None
+    try:
         chat_id = int(channel["channel_id"])
         title = (metadata or {}).get("media_title") or result.name
         duration = (metadata or {}).get("duration")
@@ -440,7 +444,7 @@ async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: i
                 chat_id=chat_id, photo=BytesIO(thumbnail), caption=post[:1024], parse_mode="HTML"
             )
         else:
-            log.warning("No thumbnail available for channel post; sending text fallback for user %s", user_id)
+            log.warning("No thumbnail available for channel post; sending text fallback to channel for user %s", user_id)
             await context.bot.send_message(chat_id=chat_id, text=post, parse_mode="HTML", disable_web_page_preview=True)
         log.info("Published FileNext %s post to configured channel %s for user %s",
                  "thumbnail" if thumbnail else "text fallback", chat_id, user_id)
