@@ -68,7 +68,7 @@ def _is_video_path(path: str) -> bool:
     normalized = (path or "").lower().rstrip("/")
     if not normalized or normalized.count("/") != 1:
         return False
-    return bool(re.fullmatch(r"/[a-z0-9][a-z0-9-]*-\\d+", normalized))
+    return bool(re.fullmatch(r"/[a-z0-9][a-z0-9-]*-\d+", normalized))
 
 
 class VePornExtractor(BaseExtractor):
