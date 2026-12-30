@@ -69,6 +69,9 @@ The generic direct-file adapter is deliberately last so site-specific adapters g
 | `UPLOAD_WORKERS` | 4 | Parallel FileNext parts (maximum 4) |
 | `DELETE_AFTER_UPLOAD` | true | Delete local video after FileNext confirms success; `false` keeps it on disk |
 | `LOG_LEVEL` | INFO | Logging level |
+| `TELEGRAM_API_ID` / `API_ID` | empty | Telegram API ID for WZGram MTProto uploads |
+| `TELEGRAM_API_HASH` / `API_HASH` | empty | Telegram API hash for WZGram MTProto uploads |
+| `WZGRAM_WORKDIR` | `storage/wzgram` | Persistent WZGram bot session directory |
 
 The downloader streams to disk and does not hold the complete video in RAM. Four uploader workers each hold one part in memory; with 10 MiB parts this is approximately 40 MiB of part payload plus HTTP/runtime overhead. Only one job per user is allowed by the initial bot implementation.
 
@@ -97,4 +100,4 @@ The bot maintains one compact status message per job with live crawling, downloa
 
 Each Telegram user can configure one destination channel with `/setchannel @channelusername`, `/setchannel -100...`, or by forwarding a post from a private channel to the bot with `/setchannel`. The bot verifies that it can post before saving the channel. The setting is stored per Telegram user in the Neon table `filenext_upload_channels` and survives restarts.
 
-Use `/channel` to view the saved destination and `/removechannel` to disable channel publishing. After each processed upload (including a duplicate that reuses an existing FileNext link), the bot sends the thumbnail with the FileNext link to the configured channel while keeping the normal private-chat reply. The bot must be an administrator with permission to post in the destination channel. `DATABASE_URL` is required.
+Use `/channel` to view the saved destination and `/removechannel` to disable channel publishing. Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`, restart the bot, configure the channel, then use `/telegram on` or the channel menu button to upload the actual video through WZGram/MTProto. WZGram uses the same `TELEGRAM_BOT_TOKEN` and stores its session under `WZGRAM_WORKDIR`. When Telegram video delivery is disabled, the existing FileNext thumbnail/link channel post remains active. The bot must be an administrator with permission to post in the destination channel. `DATABASE_URL` is required.
