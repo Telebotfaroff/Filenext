@@ -558,7 +558,7 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                         else:
                             await context.bot.send_message(chat_id=chat_id, text=caption,
                                                            parse_mode="HTML", disable_web_page_preview=True)
-                        await _publish_upload_channel(context, user_id, result, {"media_title": result.name})
+                        await _publish_upload_channel(context, user_id, result, state)
                     except Exception as item_exc:
                         log.exception("Collection item failed: %s", video_url)
                         state["failed"] = state.get("failed", 0) + 1
@@ -752,7 +752,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
                                                    parse_mode="HTML", disable_web_page_preview=True)
-                await _publish_upload_channel(context, user_id, caption, thumbnail)
+                await _publish_upload_channel(context, user_id, result, job["state"])
             except asyncio.CancelledError:
                 job["state"].update(phase="cancelled", message="Process cancelled by user")
                 raise
@@ -817,7 +817,10 @@ async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     video_url = random.choice(fresh)
                     seen.add(video_url)
                     try:
-                        result, thumbnail = await pipeline.process_with_thumbnail(video_url)
+                        adl_metadata = {}
+                        async def adl_progress(data: dict):
+                            adl_metadata.update(data)
+                        result, thumbnail = await pipeline.process_with_thumbnail(video_url, progress_callback=adl_progress)
                         if result.duplicate:
                             skipped += 1
                             outcome = "♻️ Duplicate found — existing FileNext link reused"
@@ -844,7 +847,7 @@ async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         else:
                             await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
                                 parse_mode="HTML", disable_web_page_preview=True)
-                        await _publish_upload_channel(context, user_id, caption, thumbnail)
+                        await _publish_upload_channel(context, user_id, result, adl_metadata)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
