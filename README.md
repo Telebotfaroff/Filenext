@@ -92,3 +92,9 @@ The upload benchmark workflow is separate and manually triggered; it is not run 
 ### Telegram live transfer notifications
 
 The bot maintains one compact status message per job with live crawling, download, and FileNext upload details. It displays the current filename, bytes transferred and total size, transfer speed, ETA, upload part counts/workers, and (for category/profile jobs) pages scanned, posts discovered, completed uploads, and failures. The status message refreshes automatically every 10 seconds and includes a **Refresh status** button for manual updates. Edits are throttled to avoid Telegram flood limits; videos themselves are still sent only to FileNext.
+
+## Telegram upload channel
+
+Each Telegram user can configure one destination channel with `/setchannel @channelusername`, `/setchannel -100...`, or by forwarding a post from a private channel to the bot with `/setchannel`. The bot verifies that it can post before saving the channel. The setting is stored per Telegram user in the Neon table `filenext_upload_channels` and survives restarts.
+
+Use `/channel` to view the saved destination and `/removechannel` to disable channel publishing. After each processed upload (including a duplicate that reuses an existing FileNext link), the bot sends the thumbnail with the FileNext link to the configured channel while keeping the normal private-chat reply. The bot must be an administrator with permission to post in the destination channel. `DATABASE_URL` is required.
