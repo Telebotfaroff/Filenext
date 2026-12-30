@@ -34,6 +34,15 @@ SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS filenext_media_sources_media_id_idx ON filenext_media_sources(media_id)",
+    """
+    CREATE TABLE IF NOT EXISTS filenext_upload_channels (
+        user_id BIGINT PRIMARY KEY,
+        channel_id BIGINT NOT NULL,
+        channel_title TEXT NOT NULL DEFAULT '',
+        channel_username TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
 )
 
 
@@ -198,6 +207,44 @@ class DuplicateStore:
                         last_seen_at = NOW()
                     """, canonical_url, host, source_page, title, int(row["id"]),
                 )
+
+    async def set_upload_channel(self, user_id: int, channel_id: int, title: str, username: str | None = None) -> None:
+        pool = await self._get_pool()
+        if pool is None:
+            raise RuntimeError("DATABASE_URL is required to save an upload channel.")
+        async with pool.acquire() as connection:
+            await connection.execute(
+                """
+                INSERT INTO filenext_upload_channels (user_id, channel_id, channel_title, channel_username)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (user_id) DO UPDATE SET
+                    channel_id = EXCLUDED.channel_id,
+                    channel_title = EXCLUDED.channel_title,
+                    channel_username = EXCLUDED.channel_username,
+                    updated_at = NOW()
+                """, user_id, channel_id, title, username,
+            )
+
+    async def get_upload_channel(self, user_id: int) -> dict | None:
+        pool = await self._get_pool()
+        if pool is None:
+            return None
+        async with pool.acquire() as connection:
+            row = await connection.fetchrow(
+                "SELECT channel_id, channel_title, channel_username FROM filenext_upload_channels WHERE user_id = $1",
+                user_id,
+            )
+        return dict(row) if row else None
+
+    async def remove_upload_channel(self, user_id: int) -> bool:
+        pool = await self._get_pool()
+        if pool is None:
+            raise RuntimeError("DATABASE_URL is required to manage an upload channel.")
+        async with pool.acquire() as connection:
+            result = await connection.execute(
+                "DELETE FROM filenext_upload_channels WHERE user_id = $1", user_id,
+            )
+        return result.endswith("1")
 
     async def close(self) -> None:
         if self._pool is not None:
