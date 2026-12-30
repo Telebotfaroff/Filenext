@@ -527,7 +527,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query:
         return
-    await _answer_callback_safely(query)
+    await _answer_callback_safely(query, "Opening menu…")
     action = query.data.split(":", 1)[1]
     user_id = query.from_user.id
     if action == "home":
