@@ -376,8 +376,8 @@ async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _answer_callback_safely(query, "This process is no longer running.", show_alert=True)
 
 
-async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: int, result, metadata: dict | None = None) -> bool:
-    """Publish a clean text-only FileNext video announcement to the configured channel."""
+async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: int, result, thumbnail: bytes | None = None, metadata: dict | None = None) -> bool:
+    """Publish the video thumbnail with its FileNext title, duration and share link."""
     if not pipeline or not pipeline.duplicates.configured:
         return False
     try:
@@ -393,8 +393,15 @@ async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: i
             lines.append(f"⏱ {html.escape(str(duration))}")
         lines.extend(["", f"🔗 {html.escape(result.share_url)}"])
         post = "\n".join(lines)
-        await context.bot.send_message(chat_id=chat_id, text=post, parse_mode="HTML", disable_web_page_preview=True)
-        log.info("Published FileNext text post to configured channel %s for user %s", chat_id, user_id)
+        if thumbnail:
+            await context.bot.send_photo(
+                chat_id=chat_id, photo=BytesIO(thumbnail), caption=post[:1024], parse_mode="HTML"
+            )
+        else:
+            log.warning("No thumbnail available for channel post; sending text fallback for user %s", user_id)
+            await context.bot.send_message(chat_id=chat_id, text=post, parse_mode="HTML", disable_web_page_preview=True)
+        log.info("Published FileNext %s post to configured channel %s for user %s",
+                 "thumbnail" if thumbnail else "text fallback", chat_id, user_id)
         return True
     except Exception:
         log.exception("Could not publish FileNext result to the user's configured upload channel")
@@ -560,7 +567,7 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                         else:
                             await context.bot.send_message(chat_id=chat_id, text=caption,
                                                            parse_mode="HTML", disable_web_page_preview=True)
-                        await _publish_upload_channel(context, user_id, result, state)
+                        await _publish_upload_channel(context, user_id, result, thumbnail, state)
                     except Exception as item_exc:
                         log.exception("Collection item failed: %s", video_url)
                         state["failed"] = state.get("failed", 0) + 1
@@ -754,7 +761,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
                                                    parse_mode="HTML", disable_web_page_preview=True)
-                await _publish_upload_channel(context, user_id, result, job["state"])
+                await _publish_upload_channel(context, user_id, result, thumbnail, job["state"])
             except asyncio.CancelledError:
                 job["state"].update(phase="cancelled", message="Process cancelled by user")
                 raise
@@ -849,7 +856,7 @@ async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         else:
                             await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
                                 parse_mode="HTML", disable_web_page_preview=True)
-                        await _publish_upload_channel(context, user_id, result, adl_metadata)
+                        await _publish_upload_channel(context, user_id, result, thumbnail, adl_metadata)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
