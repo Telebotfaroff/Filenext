@@ -63,6 +63,14 @@ def _videos(value):
             yield from _videos(value["@graph"])
 
 
+def _is_video_path(path: str) -> bool:
+    """VePorn video pages use a single slug ending in a numeric post ID."""
+    normalized = (path or "").lower().rstrip("/")
+    if not normalized or normalized.count("/") != 1:
+        return False
+    return bool(re.fullmatch(r"/[a-z0-9][a-z0-9-]*-\\d+", normalized))
+
+
 class VePornExtractor(BaseExtractor):
     hosts = ("veporn.com",)
 
@@ -98,11 +106,8 @@ class VePornExtractor(BaseExtractor):
             if parsed.hostname not in {"veporn.com", "www.veporn.com"}:
                 continue
             path = parsed.path.rstrip("/")
-            reserved = ("/category/", "/pornstar/", "/page/", "/tag/", "/search/")
-            looks_like_post = bool(re.search(r"-\d+$", path)) or any(
-                token in css.lower() for token in ("video", "post", "entry", "item-title")
-            )
-            if looks_like_post and not any(part in path.lower() for part in reserved) and not path.lower().endswith((".mp4", ".m4v", ".webm", ".mov")):
+            looks_like_post = _is_video_path(path)
+            if looks_like_post and not path.lower().endswith((".mp4", ".m4v", ".webm", ".mov")):
                 videos.append(absolute)
             elif ("next" in rel.lower().split() or "next" in css.lower()
                   or re.search(r"/page/\d+/?$", parsed.path)
@@ -125,9 +130,10 @@ class VePornExtractor(BaseExtractor):
             except (ValueError, TypeError):
                 cursor_info = None
         # Include all video slugs in the initial server-rendered batch.
-        for slug in re.findall(r'\\"slug\\":\\"([^\\"]+)\\"', page_text):
-            if slug and not slug.startswith(("http://", "https://")):
-                videos.append(urljoin(final_url, "/" + slug.strip("/")))
+        for slug in re.findall(r'\\\\"slug\\\\":\\\\"([^\\\\"]+)\\\\"', page_text):
+            candidate_path = "/" + slug.strip("/") if slug else ""
+            if _is_video_path(candidate_path):
+                videos.append(urljoin(final_url, candidate_path))
         videos = list(dict.fromkeys(videos))
         next_pages = list(dict.fromkeys(next_pages))
         return videos, next_pages, cursor_info
