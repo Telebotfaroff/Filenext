@@ -100,6 +100,14 @@ def _direct_player_candidates(page_text: str, page_url: str) -> list[str]:
     candidates = list(parser.candidates)
     # Plain, quoted player fields only; never execute player scripts.
     for script in parser.scripts:
+        # Some players insert a literal <video><source> fragment using
+        # JavaScript .html("...") with escaped attribute quotes.
+        # Parse the declared markup without executing the script.
+        if re.search(r"<(?:video|source)\b", script, re.I):
+            fragment = script.replace(r'\"', '"').replace(r"\'", "'").replace(r"\/", "/")
+            fragment_parser = _PlayerMetadata()
+            fragment_parser.feed(fragment)
+            candidates.extend(fragment_parser.candidates)
         for match in re.finditer(r"""(?:["']?(?:file|src|url|contentUrl|videoUrl|video_url)["']?)\s*[:=]\s*(["'])(.*?)\1""", script, re.I | re.S):
             raw = match.group(2)
             try:

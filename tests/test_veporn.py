@@ -246,5 +246,23 @@ class VePornExtractorTests(unittest.IsolatedAsyncioTestCase):
             await VePornExtractor(transport=httpx.MockTransport(handler)).extract(PAGE_URL)
 
 
+    async def test_resolves_escaped_player_video_markup(self):
+        player = "https://player.example/video/123/"
+        high = "https://cdn.example/pubs/123/1080.mp4"
+        html = r'<script>$("#jw").html("<video><source src=\"//cdn.example/pubs/123/360.mp4\" type=\"video/mp4\"/><source src=\"//cdn.example/pubs/123/1080.mp4\" type=\"video/mp4\"/></video>");</script>'
+        async def handler(request):
+            if str(request.url) == PAGE_URL:
+                return httpx.Response(200, text=HTML.replace(MEDIA_URL, player))
+            if str(request.url) == player:
+                return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+            if str(request.url) == high:
+                self.assertEqual(request.headers["referer"], player)
+                return httpx.Response(206, content=b"x", headers={"content-type": "video/mp4"})
+            raise AssertionError(f"Unexpected request {request.url}")
+        result = await VePornExtractor(transport=httpx.MockTransport(handler)).extract(PAGE_URL)
+        self.assertEqual(result.download_url, high)
+        self.assertEqual(result.download_referer, player)
+
+
 if __name__ == "__main__":
     unittest.main()
