@@ -78,7 +78,7 @@ class MediaPipeline:
 
         media = await self.registry.extract(url)
         if progress_callback:
-            await progress_callback({"phase":"download", "filename":safe_filename(media.title), "source_page":media.source_page})
+            await progress_callback({"phase":"download", "filename":safe_filename(media.title), "media_title":media.title, "duration":media.duration, "source_page":media.source_page})
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         filename = safe_filename(media.title)
         path = self.temp_dir / f"{uuid.uuid4().hex}_{filename}"
