@@ -71,6 +71,8 @@ def _fmt_duration(value) -> str | None:
         if match and any(part is not None for part in match.groups()):
             days, hours, minutes, secs = (float(part or 0) for part in match.groups())
             seconds = days * 86400 + hours * 3600 + minutes * 60 + secs
+        elif re.fullmatch(r"\d+(?:\.\d+)?", raw):
+            seconds = float(raw)
         elif re.fullmatch(r"\d+(?::\d{1,2}){1,2}", raw):
             parts = [int(part) for part in raw.split(":")]
             seconds = parts[-1] + parts[-2] * 60
@@ -470,17 +472,17 @@ async def _send_result_to_user(context, chat_id: int, thumbnail: bytes | None, c
     )
 
 
-async def setchannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Set a user's upload channel using a forwarded post or @username/channel ID."""
+async def _configure_channel(update: Update, context: ContextTypes.DEFAULT_TYPE, *, telegram: bool):
     if not pipeline or not pipeline.duplicates.configured:
-        await update.message.reply_text("⚠️ Persistent channel settings require DATABASE_URL. Add your Neon database first.")
+        await update.message.reply_text("Persistent channel settings require DATABASE_URL.")
         return
     message = update.message
+    command = "/settgchannel" if telegram else "/setchannel"
+    kind = "Telegram video" if telegram else "FileNext link"
     chat = None
-    # python-telegram-bot v20+ exposes forwarded channel metadata via forward_origin.
-    # The legacy forward_from_chat attribute no longer exists in v22.
-    forward_origin = getattr(message, "forward_origin", None)
-    forwarded_chat = getattr(forward_origin, "chat", None)
+    forwarded = getattr(message, "reply_to_message", None) or message
+    origin = getattr(forwarded, "forward_origin", None)
+    forwarded_chat = getattr(origin, "chat", None)
     if forwarded_chat is not None:
         chat = forwarded_chat
     elif context.args and len(context.args) == 1:
@@ -488,39 +490,75 @@ async def setchannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         try:
             chat = await context.bot.get_chat(int(target) if target.lstrip("-").isdigit() else target)
         except (ValueError, TelegramError) as exc:
-            await message.reply_text(f"⚠️ Could not access that channel: {html.escape(str(exc)[:250])}")
+            await message.reply_text(f"Could not access that channel: {str(exc)[:250]}")
             return
     else:
-        await message.reply_text("Send /setchannel @channelusername or /setchannel -1001234567890. You can also forward a post from a private channel. Make sure the bot is an administrator with permission to post.")
+        await message.reply_text(f"Use {command} @username or {command} -1001234567890. You can also forward a channel post and reply to it with {command}. Make the bot a channel admin first.")
+        return
+    if chat.type != "channel":
+        await message.reply_text("Please choose a Telegram channel, not a group or private chat.")
         return
     try:
-        await context.bot.send_message(chat_id=chat.id, text="✅ FileNext upload channel connected.", disable_web_page_preview=True)
-        await pipeline.duplicates.set_upload_channel(update.effective_user.id, int(chat.id), chat.title or chat.full_name or str(chat.id), getattr(chat, "username", None))
+        await context.bot.send_message(chat_id=chat.id, text=f"✅ {kind} channel connected.", disable_web_page_preview=True)
+        setter = pipeline.duplicates.set_telegram_channel if telegram else pipeline.duplicates.set_upload_channel
+        await setter(update.effective_user.id, int(chat.id), chat.title or str(chat.id), getattr(chat, "username", None))
         label = f"@{chat.username}" if getattr(chat, "username", None) else str(chat.id)
-        await message.reply_text(f"✅ Upload channel saved: <b>{html.escape(label)}</b>", parse_mode="HTML")
+        await message.reply_text(f"✅ {kind} channel saved: <b>{html.escape(label)}</b>", parse_mode="HTML")
     except Exception as exc:
         log.exception("Could not configure upload channel")
-        await message.reply_text("⚠️ I could not post in that channel, so it was not saved. Add the bot as an administrator with permission to post, then try again.\n" + f"<code>{html.escape(str(exc)[:220])}</code>", parse_mode="HTML")
+        await message.reply_text("Could not save channel. Check bot admin permissions.\n" + f"<code>{html.escape(str(exc)[:220])}</code>", parse_mode="HTML")
+
+
+async def setchannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _configure_channel(update, context, telegram=False)
+
+
+async def settgchannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _configure_channel(update, context, telegram=True)
+
+
+def _channel_label(channel):
+    if not channel:
+        return "Private chat"
+    label = f"@{channel['channel_username']}" if channel.get("channel_username") else str(channel["channel_id"])
+    return f"{html.escape(channel['channel_title'])} (<code>{html.escape(label)}</code>)"
+
+
+async def _channels_panel(user_id: int):
+    if not pipeline or not pipeline.duplicates.configured:
+        return "DATABASE_URL is required for channel settings.", _back_keyboard()
+    fn = await pipeline.duplicates.get_upload_channel(user_id)
+    tg = await pipeline.duplicates.get_telegram_channel(user_id)
+    text = (
+        "<b>📢 UPLOAD CHANNELS</b>\n\n"
+        f"☁️ FileNext links: {_channel_label(fn)}\n"
+        f"📤 Telegram videos: {_channel_label(tg)}\n\n"
+        "Set FileNext: /setchannel @username\n"
+        "Set Telegram: /settgchannel @username\n"
+        "Channel IDs and forwarded-post replies are also supported."
+    )
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🗑 Remove FileNext", callback_data="menu:removechannel"),
+         InlineKeyboardButton("🗑 Remove Telegram", callback_data="menu:removetgchannel")],
+        [InlineKeyboardButton("📤 Upload destination", callback_data="menu:destination")],
+        [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")],
+    ])
+    return text, markup
 
 
 async def channel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not pipeline or not pipeline.duplicates.configured:
-        await update.message.reply_text("DATABASE_URL is required for saved upload-channel settings.")
-        return
-    channel = await pipeline.duplicates.get_upload_channel(update.effective_user.id)
-    if not channel:
-        await update.message.reply_text("No upload channel is configured. Use /setchannel.")
-        return
-    label = f"@{channel.get('channel_username')}" if channel.get("channel_username") else str(channel["channel_id"])
-    await update.message.reply_text(f"📢 <b>Upload channel</b>\n{html.escape(channel['channel_title'])}\n<code>{html.escape(label)}</code>", parse_mode="HTML")
+    text, markup = await _channels_panel(update.effective_user.id)
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
 
 
 async def removechannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not pipeline or not pipeline.duplicates.configured:
-        await update.message.reply_text("DATABASE_URL is required for saved upload-channel settings.")
-        return
-    removed = await pipeline.duplicates.remove_upload_channel(update.effective_user.id)
-    await update.message.reply_text("✅ Upload channel removed." if removed else "No upload channel was configured.")
+    removed = bool(pipeline and pipeline.duplicates.configured and await pipeline.duplicates.remove_upload_channel(update.effective_user.id))
+    await update.message.reply_text("✅ FileNext channel removed." if removed else "No FileNext channel configured.")
+
+
+async def removetgchannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    removed = bool(pipeline and pipeline.duplicates.configured and await pipeline.duplicates.remove_telegram_channel(update.effective_user.id))
+    await update.message.reply_text("✅ Telegram channel removed. Videos will go to your private chat." if removed else "No Telegram channel configured.")
 
 
 DESTINATION_LABELS = {"filenext": "☁️ FileNext only", "telegram": "📤 Telegram only", "both": "🔄 Both FileNext + Telegram"}
@@ -531,12 +569,13 @@ async def _destination_panel(user_id: int):
         return "DATABASE_URL is required to save upload destinations.", _back_keyboard()
     mode = await pipeline.duplicates.get_upload_destination(user_id)
     channel = await pipeline.duplicates.get_upload_channel(user_id)
-    target = html.escape(channel["channel_title"]) if channel else "Your chat"
+    tg_channel = await pipeline.duplicates.get_telegram_channel(user_id)
     status = "Ready" if telegram_uploader and telegram_uploader.started else "Not connected"
     text = (
         "<b>📤 UPLOAD DESTINATION</b>\n\n"
         f"Current: <b>{DESTINATION_LABELS[mode]}</b>\n"
-        f"Delivery target: <b>{target}</b>\n"
+        f"☁️ FileNext: {_channel_label(channel)}\n"
+        f"📤 Telegram: {_channel_label(tg_channel)}\n"
         f"WZGram: <b>{status}</b>\n\n"
         "Choose where future videos should be uploaded."
     )
@@ -588,6 +627,13 @@ async def telegram_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
 
 
+def _duration_seconds(value) -> int | None:
+    formatted = _fmt_duration(value)
+    if formatted and re.fullmatch(r"\d+(?::\d{2}){1,2}", formatted):
+        return sum(int(part) * (60 ** index) for index, part in enumerate(reversed(formatted.split(":"))))
+    return None
+
+
 def _telegram_callback(context, chat_id: int, job: dict):
     async def deliver(path, media, result, thumbnail):
         if not telegram_uploader or not telegram_uploader.started:
@@ -609,7 +655,7 @@ def _telegram_callback(context, chat_id: int, job: dict):
             )
         await telegram_uploader.send_video(
             chat_id, path, caption=caption,
-            thumb=thumbnail, duration=int(float(media.duration)) if str(media.duration or "").isdigit() else None,
+            thumb=thumbnail, duration=_duration_seconds(media.duration),
             progress=progress,
         )
     return deliver
@@ -621,7 +667,8 @@ async def _process_selected(context, user_id: int, job: dict, url: str, progress
     channel = await pipeline.duplicates.get_upload_channel(user_id)
     job["upload_channel"] = channel
     job["state"]["destination"] = DESTINATION_LABELS[mode]
-    target = int(channel["channel_id"]) if channel else int(user_id)
+    tg_channel = await pipeline.duplicates.get_telegram_channel(user_id) if mode in {"telegram", "both"} else None
+    target = int(tg_channel["channel_id"]) if tg_channel else int(user_id)
     if mode in {"telegram", "both"}:
         if not telegram_uploader or not telegram_uploader.started:
             raise RuntimeError("WZGram is not connected. Check API_ID and API_HASH.")
@@ -717,21 +764,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]))
         return
     elif action == "channel":
-        if not pipeline or not pipeline.duplicates.configured:
-            text = "<b>📢 UPLOAD CHANNEL</b>\n\nDatabase is not configured, so saved channel settings are unavailable."
-        else:
-            channel = await pipeline.duplicates.get_upload_channel(user_id)
-            if channel:
-                label = f"@{channel.get('channel_username')}" if channel.get("channel_username") else str(channel["channel_id"])
-                telegram_state = DESTINATION_LABELS[await pipeline.duplicates.get_upload_destination(user_id)]
-                text = f"<b>📢 UPLOAD CHANNEL</b>\n\n🟢 <b>{html.escape(channel['channel_title'])}</b>\n<code>{html.escape(label)}</code>\n\n📤 Destination: <b>{telegram_state}</b>"
-            else:
-                text = "<b>📢 UPLOAD CHANNEL</b>\n\n⚪ No channel configured. Add the bot as a channel admin, then use /setchannel @username or forward a channel post with /setchannel."
-        markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton("📤 Upload destination", callback_data="menu:destination")],
-            [InlineKeyboardButton("🗑 Remove channel", callback_data="menu:removechannel")],
-            [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")],
-        ])
+        text, markup = await _channels_panel(user_id)
     elif action == "destination":
         text, markup = await _destination_panel(user_id)
     elif action.startswith("destination_") or action in {"telegram_on", "telegram_off"}:
@@ -744,12 +777,13 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text, markup = await _destination_panel(user_id)
             except RuntimeError as exc:
                 text, markup = html.escape(str(exc)), _back_keyboard()
-    elif action == "removechannel":
-        removed = bool(pipeline and pipeline.duplicates.configured and await pipeline.duplicates.remove_upload_channel(user_id))
-        text = "✅ Upload channel removed." if removed else "No saved upload channel was found."
-        markup = _back_keyboard()
+    elif action in {"removechannel", "removetgchannel"}:
+        if pipeline and pipeline.duplicates.configured:
+            remover = pipeline.duplicates.remove_telegram_channel if action == "removetgchannel" else pipeline.duplicates.remove_upload_channel
+            await remover(user_id)
+        text, markup = await _channels_panel(user_id)
     elif action == "settings":
-        text = "<b>⚙️ SETTINGS & CONTROLS</b>\n\n/setram MB — configure RAM protection\n/destination — choose upload destination\n/setchannel — connect a channel\n/removechannel — disconnect channel\n/cancel — cancel your processes\n/cancelall — cancel all users’ processes"
+        text = "<b>⚙️ SETTINGS & CONTROLS</b>\n\n/setram MB — configure RAM protection\n/destination — choose upload destination\n/setchannel — set FileNext link channel\n/settgchannel — set Telegram video channel\n/removechannel — remove FileNext channel\n/removetgchannel — remove Telegram channel\n/cancel — cancel your processes\n/cancelall — cancel all users’ processes"
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("📤 Upload destination", callback_data="menu:destination")], [InlineKeyboardButton("⬅️ Main menu", callback_data="menu:home")]])
     elif action == "help":
         text = "<b>❔ HELP</b>\n\n• Send a video URL for a single upload.\n• Send a category/pornstar URL to scan a collection.\n• Use ADL for continuous random uploads.\n• Open Live jobs to cancel your active work.\n• System monitor shows CPU, RAM and RAM guard status."
@@ -1269,7 +1303,9 @@ async def post_init(application: Application):
             log.exception("WZGram Telegram uploader could not start; Telegram video delivery is disabled.")
     await application.bot.set_my_commands([
         BotCommand("setchannel", "Set the FileNext upload channel"),
-        BotCommand("channel", "Show the saved upload channel"),
+        BotCommand("channel", "Show both upload channels"),
+        BotCommand("settgchannel", "Set Telegram video channel"),
+        BotCommand("removetgchannel", "Remove Telegram video channel"),
         BotCommand("removechannel", "Remove the saved upload channel"),
         BotCommand("telegram", "Enable or disable Telegram video upload"),
         BotCommand("destination", "Select FileNext, Telegram or both"),
@@ -1338,6 +1374,8 @@ def main():
     app.add_handler(CommandHandler(["system", "stats"], system_command))
     app.add_handler(CommandHandler("setram", setram_command))
     app.add_handler(CommandHandler("setchannel", setchannel_command))
+    app.add_handler(CommandHandler("settgchannel", settgchannel_command))
+    app.add_handler(CommandHandler("removetgchannel", removetgchannel_command))
     app.add_handler(CommandHandler("channel", channel_command))
     app.add_handler(CommandHandler("removechannel", removechannel_command))
     app.add_handler(CommandHandler("telegram", telegram_command))

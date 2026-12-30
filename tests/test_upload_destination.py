@@ -85,7 +85,8 @@ class UploadDestinationTests(unittest.IsolatedAsyncioTestCase):
         for mode in ("filenext", "telegram", "both"):
             store = SimpleNamespace(configured=True, set_upload_destination=AsyncMock(),
                 get_upload_destination=AsyncMock(return_value=mode),
-                get_upload_channel=AsyncMock(return_value={"channel_id": -100123, "channel_title": "Test"}))
+                get_upload_channel=AsyncMock(return_value={"channel_id": -100123, "channel_title": "FileNext"}),
+                get_telegram_channel=AsyncMock(return_value={"channel_id": -100456, "channel_title": "Telegram"}))
             pipe = SimpleNamespace(duplicates=store, process_with_thumbnail=AsyncMock())
             with patch.object(app, "pipeline", pipe), patch.object(app, "telegram_uploader", SimpleNamespace(started=True)):
                 await app._set_destination(123, mode)
@@ -96,7 +97,7 @@ class UploadDestinationTests(unittest.IsolatedAsyncioTestCase):
                 await app._process_selected(None, 123, {"state": {}}, "https://example.com/video", None)
                 kwargs = pipe.process_with_thumbnail.call_args.kwargs
                 self.assertEqual(kwargs["destination"], mode)
-                self.assertEqual(kwargs["telegram_chat_id"], None if mode == "filenext" else -100123)
+                self.assertEqual(kwargs["telegram_chat_id"], None if mode == "filenext" else -100456)
 
     async def test_prevents_unavailable_telegram_mode(self):
         store = SimpleNamespace(configured=True, set_upload_destination=AsyncMock())
@@ -104,3 +105,21 @@ class UploadDestinationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "WZGram"):
                 await app._set_destination(123, "telegram")
             store.set_upload_destination.assert_not_awaited()
+
+    async def test_telegram_channel_unset_does_not_reuse_filenext_channel(self):
+        store = SimpleNamespace(configured=True,
+            get_upload_destination=AsyncMock(return_value="both"),
+            get_upload_channel=AsyncMock(return_value={"channel_id": -100123, "channel_title": "FileNext"}),
+            get_telegram_channel=AsyncMock(return_value=None))
+        pipe = SimpleNamespace(duplicates=store, process_with_thumbnail=AsyncMock())
+        job = {"state": {}}
+        with patch.object(app, "pipeline", pipe), patch.object(app, "telegram_uploader", SimpleNamespace(started=True)):
+            await app._process_selected(None, 123, job, "https://example.com/video", None)
+        self.assertEqual(job["upload_channel"]["channel_id"], -100123)
+        self.assertEqual(pipe.process_with_thumbnail.call_args.kwargs["telegram_chat_id"], 123)
+
+    def test_duration_sources(self):
+        self.assertEqual(app._duration_seconds("PT34M4S"), 2044)
+        self.assertEqual(app._duration_seconds("01:02:03"), 3723)
+        self.assertEqual(app._duration_seconds("12.5"), 12)
+        self.assertIsNone(app._duration_seconds(None))

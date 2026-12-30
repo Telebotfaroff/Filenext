@@ -46,6 +46,15 @@ SCHEMA = (
     """,
     "ALTER TABLE filenext_upload_channels ADD COLUMN IF NOT EXISTS telegram_upload_enabled BOOLEAN NOT NULL DEFAULT FALSE",
     """
+    CREATE TABLE IF NOT EXISTS filenext_telegram_channels (
+        user_id BIGINT PRIMARY KEY,
+        channel_id BIGINT NOT NULL,
+        channel_title TEXT NOT NULL DEFAULT '',
+        channel_username TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS filenext_upload_destinations (
         user_id BIGINT PRIMARY KEY,
         destination TEXT NOT NULL CHECK (destination IN ('filenext', 'telegram', 'both'))
@@ -282,6 +291,42 @@ class DuplicateStore:
                 ON CONFLICT (chat_id, canonical_url) DO NOTHING
                 """, chat_id, canonical_url, sha256, title, size,
             )
+
+    async def set_telegram_channel(self, user_id: int, channel_id: int, title: str, username: str | None = None):
+        pool = await self._get_pool()
+        if pool is None:
+            raise RuntimeError("DATABASE_URL is required to save a Telegram channel.")
+        async with pool.acquire() as connection:
+            await connection.execute(
+                """
+                INSERT INTO filenext_telegram_channels (user_id, channel_id, channel_title, channel_username)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (user_id) DO UPDATE SET channel_id = EXCLUDED.channel_id,
+                    channel_title = EXCLUDED.channel_title, channel_username = EXCLUDED.channel_username,
+                    updated_at = NOW()
+                """, user_id, channel_id, title, username,
+            )
+
+    async def get_telegram_channel(self, user_id: int) -> dict | None:
+        pool = await self._get_pool()
+        if pool is None:
+            return None
+        async with pool.acquire() as connection:
+            row = await connection.fetchrow(
+                "SELECT channel_id, channel_title, channel_username FROM filenext_telegram_channels WHERE user_id = $1",
+                user_id,
+            )
+        return dict(row) if row else None
+
+    async def remove_telegram_channel(self, user_id: int) -> bool:
+        pool = await self._get_pool()
+        if pool is None:
+            return False
+        async with pool.acquire() as connection:
+            result = await connection.execute(
+                "DELETE FROM filenext_telegram_channels WHERE user_id = $1", user_id
+            )
+        return result.endswith("1")
 
     async def set_upload_channel(self, user_id: int, channel_id: int, title: str, username: str | None = None) -> None:
         pool = await self._get_pool()

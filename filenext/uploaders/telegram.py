@@ -3,12 +3,52 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
+import math
+import logging
 from io import BytesIO
 from pathlib import Path
 from typing import Callable
 
 from PIL import Image, ImageOps
 from pyrogram import Client, enums
+
+
+log = logging.getLogger(__name__)
+
+
+async def probe_video(path: Path) -> dict:
+    """Read video metadata without decoding or loading the file into memory."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,duration:format=duration", "-of", "json", str(path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            output, _ = await asyncio.wait_for(process.communicate(), timeout=20)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if process.returncode is None:
+                process.kill()
+            await process.communicate()
+            raise
+        if process.returncode:
+            return {}
+        data = json.loads(output)
+        stream = (data.get("streams") or [{}])[0]
+        def positive(value):
+            try:
+                number = float(value)
+                return number if math.isfinite(number) and number > 0 else 0
+            except (TypeError, ValueError):
+                return 0
+        seconds = positive(stream.get("duration")) or positive(data.get("format", {}).get("duration"))
+        return {"duration": max(1, round(seconds)) if seconds else 0,
+                "width": int(positive(stream.get("width"))),
+                "height": int(positive(stream.get("height")))}
+    except (OSError, ValueError, asyncio.TimeoutError):
+        log.warning("Could not probe video metadata; using available source duration.")
+        return {}
 
 
 class TelegramUploader:
@@ -97,6 +137,11 @@ class TelegramUploader:
                     if inspect.isawaitable(result):
                         await result
 
+            metadata = await probe_video(video)
+            actual_duration = metadata.get("duration") or max(0, int(duration or 0))
+            dimensions = {key: metadata[key] for key in ("width", "height") if metadata.get(key)}
+            if not actual_duration:
+                raise ValueError("Video duration could not be determined. Install ffprobe or check the media file.")
             thumbnail = self._prepare_thumbnail(thumb)
             try:
                 message = await self._client.send_video(
@@ -104,7 +149,8 @@ class TelegramUploader:
                     video=str(video),
                     caption=caption,
                     parse_mode=enums.ParseMode.HTML,
-                    duration=max(0, int(duration or 0)),
+                    duration=actual_duration,
+                    **dimensions,
                     thumb=thumbnail,
                     supports_streaming=True,
                     progress=report if progress else None,

@@ -96,8 +96,11 @@ The upload benchmark workflow is separate and manually triggered; it is not run 
 
 The bot maintains one compact status message per job with live crawling, download, and selected upload details. It displays the current filename, bytes transferred and total size, transfer speed, ETA, upload part counts/workers, and (for category/profile jobs) pages scanned, posts discovered, completed uploads, and failures. The status message refreshes automatically every 10 seconds and includes a **Refresh status** button for manual updates. Edits are throttled to avoid Telegram flood limits; delivery follows the selected destination.
 
-## Telegram upload channel
+## Upload channels and video metadata
 
-Each Telegram user can configure one destination channel with `/setchannel @channelusername`, `/setchannel -100...`, or by forwarding a post from a private channel to the bot with `/setchannel`. The bot verifies that it can post before saving the channel. The setting is stored per Telegram user in the Neon table `filenext_upload_channels` and survives restarts.
+Configure FileNext links with `/setchannel @username` and Telegram videos independently with `/settgchannel @username`. Numeric channel IDs are supported, or forward a channel post and reply to it with either command. The bot must be a channel admin. Use `/channel` to view both channels and `/removechannel` or `/removetgchannel` to remove one. The existing FileNext channel is preserved. Telegram videos go to the user's private chat until a Telegram channel is configured; they never implicitly use the FileNext channel.
 
-Use /destination (or the **Upload destination** menu) to select **FileNext only**, **Telegram only**, or **both**. The choice is saved per user in Neon and applies to single, collection, and ADL transfers. Telegram uploads use WZGram with `API_ID` and `API_HASH` (or their `TELEGRAM_` aliases). A configured channel receives the selected deliveries; otherwise FileNext results return to the requesting chat and Telegram videos go to the user's private chat. Telegram-only mode does not upload to FileNext. Existing /telegram on selects both, and /telegram off selects FileNext only. Use /channel to view the saved channel and /removechannel to disconnect it. `DATABASE_URL` is required.
+Use `/destination` to select FileNext only, Telegram only or both. Settings are stored per user in Neon. Telegram video uploads use FFprobe to read actual duration and resolution, with source duration as a fallback. Install FFmpeg (including ffprobe) on the host; the Colab notebook installs it when missing. If neither source yields a duration the upload fails with a clear error instead of publishing a video with zero duration.
+
+
+Legacy `/telegram on` selects both; `/telegram off` selects FileNext only. All modes work with single, collection, and ADL transfers. `DATABASE_URL` is required for persistence.

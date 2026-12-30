@@ -1,5 +1,7 @@
 import asyncio
 import tempfile
+import shutil
+import subprocess
 import unittest
 from io import BytesIO
 from pathlib import Path
@@ -9,6 +11,7 @@ from PIL import Image
 from pyrogram.enums import ParseMode
 
 from filenext.uploaders import TelegramUploader
+from filenext.uploaders.telegram import probe_video
 from filenext.bot import app
 
 
@@ -87,6 +90,26 @@ class TelegramUploaderTests(unittest.IsolatedAsyncioTestCase):
                 client.stop = AsyncMock()
                 client.send_video = AsyncMock(side_effect=send)
                 await uploader.start()
-                await asyncio.gather(*(uploader.send_video(-1001234567, path) for _ in range(3)))
+                await asyncio.gather(*(uploader.send_video(-1001234567, path, duration=12) for _ in range(3)))
                 self.assertEqual(peak, 1)
+                await uploader.stop()
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
+    async def test_real_video_probe_and_upload_metadata(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            path = Path(workdir) / "sample.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "color=c=blue:s=320x240:r=10", "-t", "3",
+                            "-c:v", "mpeg4", str(path)], check=True)
+            self.assertEqual(await probe_video(path), {"duration": 3, "width": 320, "height": 240})
+            with patch("filenext.uploaders.telegram.Client") as client_type:
+                client = client_type.return_value
+                client.start = AsyncMock()
+                client.stop = AsyncMock()
+                client.send_video = AsyncMock(return_value=object())
+                uploader = TelegramUploader("12345", "dummy", "12345:dummy", workdir=workdir)
+                await uploader.start()
+                await uploader.send_video(123, path, duration=60)
+                kwargs = client.send_video.call_args.kwargs
+                self.assertEqual((kwargs["duration"], kwargs["width"], kwargs["height"]), (3, 320, 240))
                 await uploader.stop()
