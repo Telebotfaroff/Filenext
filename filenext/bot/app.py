@@ -417,14 +417,14 @@ async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _answer_callback_safely(query, "This process is no longer running.", show_alert=True)
 
 
-async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: int, result, thumbnail: bytes | None = None, metadata: dict | None = None) -> bool:
-    """Publish the video thumbnail with its FileNext title, duration and share link."""
+async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: int, result, thumbnail: bytes | None = None, metadata: dict | None = None) -> bool | None:
+    """Publish to the configured channel; return None only when no channel is configured."""
     if not pipeline or not pipeline.duplicates.configured:
-        return False
+        return None
     try:
         channel = await pipeline.duplicates.get_upload_channel(user_id)
         if not channel:
-            return False
+            return None
         chat_id = int(channel["channel_id"])
         title = (metadata or {}).get("media_title") or result.name
         duration = (metadata or {}).get("duration")
@@ -448,6 +448,23 @@ async def _publish_upload_channel(context: ContextTypes.DEFAULT_TYPE, user_id: i
     except Exception:
         log.exception("Could not publish FileNext result to the user's configured upload channel")
         return False
+
+
+async def _send_result_to_user(context, chat_id: int, thumbnail: bytes | None, caption: str, *, label: str):
+    """Send a result preview to the user only when no upload channel is configured."""
+    if thumbnail:
+        try:
+            await context.bot.send_photo(
+                chat_id=chat_id, photo=BytesIO(thumbnail),
+                caption=caption[:1024], parse_mode="HTML",
+            )
+            return
+        except Exception:
+            log.exception("%s thumbnail preview failed", label)
+    await context.bot.send_message(
+        chat_id=chat_id, text=caption,
+        parse_mode="HTML", disable_web_page_preview=True,
+    )
 
 
 async def setchannel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -698,18 +715,15 @@ async def _run_collection_download(context, *, chat_id: int, user_id: int, urls:
                             f"<b>File:</b> <code>{html.escape(result.name)}</code>\n"
                             f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}"
                         )
-                        if thumbnail:
-                            try:
-                                await context.bot.send_photo(chat_id=chat_id, photo=BytesIO(thumbnail),
-                                                             caption=caption[:1024], parse_mode="HTML")
-                            except Exception:
-                                log.exception("Could not send collection thumbnail preview")
-                                await context.bot.send_message(chat_id=chat_id, text=caption,
-                                                               parse_mode="HTML", disable_web_page_preview=True)
-                        else:
-                            await context.bot.send_message(chat_id=chat_id, text=caption,
-                                                           parse_mode="HTML", disable_web_page_preview=True)
-                        await _publish_upload_channel(context, user_id, result, thumbnail, state)
+                        channel_result = await _publish_upload_channel(
+                            context, user_id, result, thumbnail, state
+                        )
+                        if channel_result is None:
+                            await _send_result_to_user(
+                                context, chat_id, thumbnail, caption, label="Collection"
+                            )
+                        elif channel_result is False:
+                            log.error("Collection result was not delivered: configured channel publish failed.")
                     except Exception as item_exc:
                         log.exception("Collection item failed: %s", video_url)
                         state["failed"] = state.get("failed", 0) + 1
@@ -892,18 +906,15 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 caption_title = "<b>♻️ Duplicate detected — existing upload reused</b>" if result.duplicate else "<b>✅ Upload complete</b>"
                 caption = (f"{caption_title}\n\n<b>File:</b> <code>{html.escape(result.name)}</code>\n"
                            f"<b>Size:</b> {_fmt_size(result.size)}\n<b>FileNext:</b> {result.share_url}")
-                if thumbnail:
-                    try:
-                        await context.bot.send_photo(chat_id=update.effective_chat.id, photo=BytesIO(thumbnail),
-                                                     caption=caption[:1024], parse_mode="HTML")
-                    except Exception:
-                        log.exception("Could not send Telegram thumbnail preview")
-                        await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
-                                                       parse_mode="HTML", disable_web_page_preview=True)
-                else:
-                    await context.bot.send_message(chat_id=update.effective_chat.id, text=caption,
-                                                   parse_mode="HTML", disable_web_page_preview=True)
-                await _publish_upload_channel(context, user_id, result, thumbnail, job["state"])
+                channel_result = await _publish_upload_channel(
+                    context, user_id, result, thumbnail, job["state"]
+                )
+                if channel_result is None:
+                    await _send_result_to_user(
+                        context, update.effective_chat.id, thumbnail, caption, label="Single upload"
+                    )
+                elif channel_result is False:
+                    log.error("Single-upload result was not delivered: configured channel publish failed.")
             except asyncio.CancelledError:
                 job["state"].update(phase="cancelled", message="Process cancelled by user")
                 raise
@@ -1032,26 +1043,15 @@ async def adl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             f"<b>FileNext:</b> {result.share_url}\\n\\n"
                             f"🎲 ADL totals: {uploaded} uploaded • {duplicates} duplicates • {failed} failed"
                         )
-                        if thumbnail:
-                            try:
-                                await context.bot.send_photo(
-                                    chat_id=chat_id, photo=BytesIO(thumbnail),
-                                    caption=caption[:1024], parse_mode="HTML",
-                                )
-                            except Exception:
-                                log.exception("ADL thumbnail preview failed")
-                                await context.bot.send_message(
-                                    chat_id=chat_id, text=caption,
-                                    parse_mode="HTML", disable_web_page_preview=True,
-                                )
-                        else:
-                            await context.bot.send_message(
-                                chat_id=chat_id, text=caption,
-                                parse_mode="HTML", disable_web_page_preview=True,
-                            )
-                        await _publish_upload_channel(
+                        channel_result = await _publish_upload_channel(
                             context, user_id, result, thumbnail, adl_metadata
                         )
+                        if channel_result is None:
+                            await _send_result_to_user(
+                                context, chat_id, thumbnail, caption, label="ADL"
+                            )
+                        elif channel_result is False:
+                            log.error("ADL result was not delivered: configured channel publish failed.")
                         await _edit_status(context, job, force=True)
                     except asyncio.CancelledError:
                         raise
