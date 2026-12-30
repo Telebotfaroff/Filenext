@@ -92,7 +92,8 @@ class MediaPipeline:
                         output = BytesIO()
                         image.save(output, format="JPEG", quality=94, subsampling=0, optimize=True)
                         return output.getvalue() if output.tell() <= THUMBNAIL_MAX_BYTES else None
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError, OSError):
+            log.warning("Could not validate or prepare source thumbnail", exc_info=True)
             return None
 
     async def _process(self, url: str, *, with_thumbnail: bool, progress_callback: Callable[[dict], Awaitable[None]] | None = None):
