@@ -661,7 +661,6 @@ def _telegram_callback(context, chat_id: int, job: dict, *, separate_thumbnail: 
             '<a href="https://t.me/lokidevx">☁️ DEVX</a> · <b>TELEGRAM VIDEO</b>\n\n'
             f'🎬 <b>{html.escape(str(media.title))}</b>'
             + (f'\n⏱ {html.escape(duration)}' if duration else '')
-            + (f'\n\n🔗 {html.escape(result.share_url)}' if result.share_url else '')
         )
         started = time.monotonic()
         def progress(current: int, total: int):
